@@ -1,0 +1,132 @@
+# ═══════════════════════════════════════════════════════════════════════
+# Aether Media — Electron Builder Configuration (Lite Edition)
+# No bundled Playwright/Chromium — smaller download
+# Professional GitHub Release Build
+# ═══════════════════════════════════════════════════════════════════════
+
+appId: com.aether.media
+productName: Aether Media
+artifactName: ${productName}-${version}-${os}-${arch}.${ext}
+copyright: Copyright © 2024-2026 Aether Media
+npmRebuild: false
+electronDist: node_modules/electron/dist
+
+# ── Output ──────────────────────────────────────────────────────────────
+directories:
+  output: release
+  buildResources: resources/branding
+
+# ── Included files ──────────────────────────────────────────────────────
+files:
+  - electron/**/*
+  - core/**/*
+  - dist/**/*
+  - package.json
+  - index.html
+  - "!app/package.json"
+  - "!src/**/*"
+  - "!release/**/*"
+  - "!renderer/**/*"
+  - "!ms-playwright/**/*"
+  - "!resources/scripts/**/*"
+  - "!resources/branding/**/*"
+  - "!resources/adblock/**/*"
+  - "!bin/**/*"
+  - "!Playlist/**/*"
+  - "!docs/**/*"
+  - "!gofile.io/**/*"
+  - "!.git/**/*"
+  - "!.github/**/*"
+  - "!node_modules/.cache/**/*"
+  - "!node_modules/**/README.md"
+  - "!node_modules/**/CHANGELOG.md"
+  - "!node_modules/**/LICENSE*"
+  - "!node_modules/**/*.d.ts"
+  - "!node_modules/**/*.map"
+  - "!node_modules/**/*.ts"
+  - "!node_modules/**/test/**/*"
+  - "!node_modules/**/tests/**/*"
+  - "!node_modules/**/docs/**/*"
+  - "!node_modules/**/example/**/*"
+  - "!node_modules/**/examples/**/*"
+
+extraMetadata:
+  main: electron/aether-electron-main.cjs
+
+# ── Extra resources (bundled outside asar) ──────────────────────────────
+extraResources:
+  - from: bin
+    to: bin
+    filter:
+      - "ffmpeg.exe"
+      - "ffprobe.exe"
+      - "yt-dlp.exe"
+  - from: resources/adblock
+    to: resources/adblock
+    filter:
+      - "bundled-filters.txt"
+      - "resources.json"
+      - "pw-engine-v11.bin"
+  - from: resources/public/ass
+    to: public/ass
+    filter:
+      - "jassub-*"
+      - "default.woff2"
+  - from: resources/public/fonts
+    to: public/fonts
+    filter:
+      - "*.ttf"
+      - "*.otf"
+
+# ── Asar unpacking ─────────────────────────────────────────────────────
+# No native npm wrappers needed; yt-dlp runs cleanly via extraResources/bin & yt-dlp-manager.cjs
+
+# ═══════════════════════════════════════════════════════════════════════
+# WINDOWS TARGETS
+# ═══════════════════════════════════════════════════════════════════════
+
+win:
+  icon: resources/branding/icon.ico
+  executableName: Aether Media
+  target:
+    # ── 1. NSIS Installer (primary — most users) ──
+    - target: nsis
+      arch:
+        - x64
+    # ── 2. Portable EXE (single file, no install needed) ──
+    - target: portable
+      arch:
+        - x64
+    # ── 3. ZIP Archive (extract-and-run, developer-friendly) ──
+    - target: zip
+      arch:
+        - x64
+    # ── 4. 7z Archive (smaller download, power users) ──
+    - target: 7z
+      arch:
+        - x64
+
+# ── NSIS Installer Settings ────────────────────────────────────────────
+nsis:
+  oneClick: false
+  perMachine: false
+  allowElevation: true
+  allowToChangeInstallationDirectory: true
+  deleteAppDataOnUninstall: false
+  createDesktopShortcut: always
+  createStartMenuShortcut: true
+  shortcutName: Aether Media
+  uninstallDisplayName: Aether Media
+  artifactName: ${productName}-Setup-${version}-${arch}.${ext}
+  differentialPackage: false
+  warningsAsErrors: false
+  installerHeaderIcon: resources/branding/icon.ico
+
+# ── Portable Settings ──────────────────────────────────────────────────
+portable:
+  artifactName: ${productName}-Portable-${version}-${arch}.${ext}
+
+# ═══════════════════════════════════════════════════════════════════════
+# COMPRESSION
+# ═══════════════════════════════════════════════════════════════════════
+compression: maximum
