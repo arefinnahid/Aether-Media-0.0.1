@@ -1,0 +1,795 @@
+import type { MutableRefObject } from "react";
+import shaka from "shaka-player";
+import { getElectronApi } from "../electron-bridge";
+import type { SubtitleTrack } from "../subtitle-utils";
+import {
+  PLAYREADY_KEY_SYSTEM,
+  WIDEVINE_KEY_SYSTEM,
+  classifyShakaDrmError,
+  mergeDrmConfigs,
+  parseClearKeyInput,
+  type DrmDiagnosticsSnapshot,
+  type DrmSessionConfig,
+} from "./drm-config";
+import {
+  applyDrmModeToProxyUrl,
+  buildLicenseProxyUrl,
+  buildShakaConfig,
+  buildShakaQualityLevels,
+  detectSegmentContentType,
+  discoverShakaAudioTracks,
+  discoverShakaTextTracks,
+  normalizeClearKeyLicenseResponse,
+  type ShakaStreamFormat,
+} from "./shaka-helpers";
+
+export interface InitializeShakaPlayerParams {
+  format: ShakaStreamFormat;
+  targetUrl: string;
+  video: HTMLVideoElement;
+  isCancelled: () => boolean;
+  shakaRef: MutableRefObject<shaka.Player | null>;
+  activeEngineRef: MutableRefObject<"shaka" | "native" | null>;
+  shakaDestroyPromiseRef: MutableRefObject<Promise<void> | null>;
+  pendingRetrySeekTimeRef: MutableRefObject<number | null>;
+  autoPlayPendingRef: MutableRefObject<boolean>;
+  isRetryingStreamRef: MutableRefObject<boolean>;
+  streamRetryAttemptRef: MutableRefObject<number>;
+  youtubeQualitySwitchPendingRef: MutableRefObject<boolean>;
+  streamDrmKeysRef: MutableRefObject<Record<string, string> | null>;
+  streamDrmConfigRef?: MutableRefObject<DrmSessionConfig | null>;
+  isDrmRecoveringRef?: MutableRefObject<boolean>;
+  drmRecoveryAttemptRef?: MutableRefObject<number>;
+  loadedUrlInputRef: MutableRefObject<string>;
+  preserveQualityOptionsRef: MutableRefObject<boolean>;
+  isYoutubeStreamRef: MutableRefObject<boolean>;
+  currentQualityLabelRef: MutableRefObject<string>;
+  selectedQualityValueRef: MutableRefObject<string | null>;
+  hasNativeMultiLevelQualityRef: MutableRefObject<boolean>;
+  preserveAudioTracksRef: MutableRefObject<boolean>;
+  stableVideoTitleRef: MutableRefObject<string>;
+  isRemoteRemuxRef: MutableRefObject<boolean>;
+  setVideoTitle: (title: string) => void;
+  setIsOnlineLoading: (loading: boolean) => void;
+  setOnlineLoadingText: (text: string) => void;
+  setIsYoutubeLive: (live: boolean) => void;
+  setQualityOptions: (opts: any) => void;
+  setQuality: (quality: string) => void;
+  setAvailableAudioTracks: (tracks: any) => void;
+  setAudioTrack: (track: string) => void;
+  setSelectedAudioTrackId: (id: string) => void;
+  setAvailableTextTracks: (updater: (prev: SubtitleTrack[]) => SubtitleTrack[]) => void;
+  cleanTrackName: (name: string | null | undefined, language?: string | null) => string;
+  formatTrackLabel: (baseLabel: string, language?: string | null, disposition?: any, trackType?: "audio" | "subtitle") => string;
+  buildRemuxUrl: (opts: { url: string; vindex?: number; aindex?: number; ss?: number; headers?: string }) => string;
+  tryAutoPlay: () => void;
+  unfreezeFrame: (instant?: boolean) => void;
+  onFatalError: () => void;
+  onDrmDiagnosticsUpdate?: (snapshot: DrmDiagnosticsSnapshot | null) => void;
+  onDrmFatalError?: (userMessage: string) => void;
+}
+
+export interface ShakaNetworkingFilterOptions {
+  streamUrl: string;
+  getReferer: () => string;
+  getDrmConfig?: () => DrmSessionConfig | null;
+  onLicenseRequestSent?: () => void;
+  onLicenseResponseReceived?: (latencyMs: number | null) => void;
+}
+
+/**
+ * Registers Shaka request Referer/Origin headers, DRM license header/proxy routing,
+ * ClearKey response JWK normalization, and segment TS/fMP4 content-type sniffing.
+ */
+export function registerShakaNetworkingFilters(
+  shakaPlayer: shaka.Player,
+  getRefererOrOpts: (() => string) | ShakaNetworkingFilterOptions
+): void {
+  const opts: ShakaNetworkingFilterOptions =
+    typeof getRefererOrOpts === "function"
+      ? { streamUrl: "", getReferer: getRefererOrOpts }
+      : getRefererOrOpts;
+
+  const networkingEngine = shakaPlayer.getNetworkingEngine();
+  if (!networkingEngine) return;
+
+  const isElectronRuntime = Boolean(getElectronApi());
+  const licenseTimers = new WeakMap<any, number>();
+
+  networkingEngine.registerRequestFilter((type: any, request: any) => {
+    const firstUri = String(request?.uris?.[0] || "");
+
+    if (type === shaka.net.NetworkingEngine.RequestType.LICENSE) {
+      licenseTimers.set(request, Date.now());
+      opts.onLicenseRequestSent?.();
+
+      const drmConfig = opts.getDrmConfig?.() || null;
+      if (drmConfig?.licenseHeaders) {
+        for (const [hk, hv] of Object.entries(drmConfig.licenseHeaders)) {
+          if (hk && hv != null) {
+            request.headers[hk] = hv;
+          }
+        }
+      }
+
+      if (drmConfig?.useLicenseProxy && firstUri) {
+        const proxied = buildLicenseProxyUrl(firstUri, opts.streamUrl, isElectronRuntime);
+        if (proxied && proxied !== firstUri) {
+          request.uris = [proxied];
+          request.headers["X-Aether-License"] = "1";
+        }
+      }
+      return;
+    }
+
+    const isElectronLocalProxy = /^https?:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?\/proxy(?:\/|\?|$)/i.test(firstUri);
+    if (!isElectronLocalProxy) return;
+
+    const referer = opts.getReferer() || "";
+    if (referer && /^https?:\/\//i.test(referer)) {
+      try {
+        request.headers["Referer"] = new URL(referer).origin + "/";
+        request.headers["Origin"] = new URL(referer).origin;
+      } catch { }
+    }
+  });
+
+  networkingEngine.registerResponseFilter((type: any, response: any) => {
+    if (type === shaka.net.NetworkingEngine.RequestType.LICENSE) {
+      const startedAt = licenseTimers.get(response.originalRequest);
+      const latencyMs =
+        typeof response.timeMs === "number" && response.timeMs > 0
+          ? Math.round(response.timeMs)
+          : startedAt
+            ? Math.max(0, Date.now() - startedAt)
+            : null;
+
+      if (response.data) {
+        const normalizedJwk = normalizeClearKeyLicenseResponse(response.data);
+        if (normalizedJwk) {
+          response.data = normalizedJwk.buffer.slice(
+            normalizedJwk.byteOffset,
+            normalizedJwk.byteOffset + normalizedJwk.byteLength
+          );
+          response.headers["content-type"] = "application/json";
+        }
+      }
+
+      opts.onLicenseResponseReceived?.(latencyMs);
+      return;
+    }
+
+    if (type === shaka.net.NetworkingEngine.RequestType.SEGMENT) {
+      if (response.data && response.data.byteLength >= 8) {
+        const detectedType = detectSegmentContentType(
+          response.data,
+          response.headers?.["content-type"] || ""
+        );
+        if (detectedType) {
+          response.headers["content-type"] = detectedType;
+        }
+      }
+
+      const size = response.data?.byteLength ?? 0;
+      const time = response.timeMs ?? 0;
+      if (time > 0 && size > 0) {
+        const bps = (size * 8) / (time / 1000);
+        console.log(`[SHAKA-NET] Segment: ${(size / 1024).toFixed(1)} KB in ${time} ms (${(bps / 1_000_000).toFixed(2)} Mbps)`);
+      }
+    }
+  });
+}
+
+function fallbackHlsCodecToLiveRemux(
+  shakaPlayer: shaka.Player,
+  targetUrl: string,
+  params: InitializeShakaPlayerParams,
+  reasonLabel: string
+): void {
+  const electron = getElectronApi();
+  if (!electron) {
+    console.warn(`[SHAKA] ${reasonLabel} in browser mode — checking native HLS playback support`);
+    try {
+      shakaPlayer.destroy().catch(() => { });
+    } catch { }
+    params.shakaRef.current = null;
+    if (params.video.canPlayType("application/vnd.apple.mpegurl")) {
+      params.activeEngineRef.current = "native";
+      params.video.src = targetUrl;
+      params.setIsOnlineLoading(false);
+      params.tryAutoPlay();
+      return;
+    }
+    if (params.isDrmRecoveringRef) params.isDrmRecoveringRef.current = false;
+    params.onFatalError();
+    return;
+  }
+
+  console.warn(`[SHAKA] ${reasonLabel} — invalidating route cache & falling back to live remux via /proxy-remux`);
+  try {
+    electron.ipcRenderer?.invoke("invalidate-stream-route", targetUrl);
+  } catch (e) {
+    console.warn("[SHAKA] Failed to invalidate stream route cache:", e);
+  }
+  try {
+    shakaPlayer.destroy().catch(() => { });
+  } catch { }
+  params.shakaRef.current = null;
+  params.activeEngineRef.current = "native";
+  params.isRemoteRemuxRef.current = true;
+  params.video.src = params.buildRemuxUrl({
+    url: targetUrl,
+    vindex: 0,
+    aindex: 0,
+    ss: 0,
+  });
+  params.setIsOnlineLoading(false);
+  params.tryAutoPlay();
+}
+
+/**
+ * Initializes and attaches Shaka Player for either DASH or HLS streams using shared configuration,
+ * DRM session/recovery lifecycle, segment sniffing, track discovery, and live-remux fallback logic.
+ */
+export async function initializeShakaPlayer(params: InitializeShakaPlayerParams): Promise<void> {
+  const {
+    format,
+    targetUrl,
+    video,
+    isCancelled,
+    shakaRef,
+    activeEngineRef,
+    shakaDestroyPromiseRef,
+    pendingRetrySeekTimeRef,
+    autoPlayPendingRef,
+    isRetryingStreamRef,
+    streamRetryAttemptRef,
+    youtubeQualitySwitchPendingRef,
+    streamDrmKeysRef,
+    streamDrmConfigRef,
+    isDrmRecoveringRef,
+    drmRecoveryAttemptRef,
+    loadedUrlInputRef,
+    preserveQualityOptionsRef,
+    isYoutubeStreamRef,
+    currentQualityLabelRef,
+    selectedQualityValueRef,
+    hasNativeMultiLevelQualityRef,
+    preserveAudioTracksRef,
+    stableVideoTitleRef,
+    setVideoTitle,
+    setIsOnlineLoading,
+    setOnlineLoadingText,
+    setIsYoutubeLive,
+    setQualityOptions,
+    setQuality,
+    setAvailableAudioTracks,
+    setAudioTrack,
+    setSelectedAudioTrackId,
+    setAvailableTextTracks,
+    cleanTrackName,
+    formatTrackLabel,
+    unfreezeFrame,
+    onFatalError,
+    onDrmDiagnosticsUpdate,
+    onDrmFatalError,
+  } = params;
+
+  const isHls = format === "HLS";
+
+  if (isHls) {
+    if (shakaDestroyPromiseRef.current) {
+      await shakaDestroyPromiseRef.current;
+    }
+    if (isCancelled()) return;
+  }
+
+  activeEngineRef.current = "shaka";
+  shaka.polyfill.installAll();
+
+  if (!shaka.Player.isBrowserSupported()) {
+    setVideoTitle(`${format} is not supported (Shaka Player)`);
+    if (isHls) onFatalError();
+    return;
+  }
+
+  if (isHls && shakaRef.current) {
+    try {
+      await shakaRef.current.destroy();
+    } catch { }
+    shakaRef.current = null;
+  }
+  if (isCancelled()) return;
+
+  const normalizedClearKeys =
+    streamDrmKeysRef.current && Object.keys(streamDrmKeysRef.current).length > 0
+      ? parseClearKeyInput(streamDrmKeysRef.current)
+      : undefined;
+
+  const effectiveDrmConfig: DrmSessionConfig | null = mergeDrmConfigs(
+    normalizedClearKeys && Object.keys(normalizedClearKeys).length > 0
+      ? { scheme: "clearkey", clearKeys: normalizedClearKeys }
+      : null,
+    streamDrmConfigRef?.current || null
+  );
+
+  if (streamDrmConfigRef && effectiveDrmConfig) {
+    streamDrmConfigRef.current = effectiveDrmConfig;
+  }
+
+  const effectiveTargetUrl = applyDrmModeToProxyUrl(targetUrl, effectiveDrmConfig);
+
+  const shakaPlayer = new shaka.Player();
+
+  const rawBufferTarget = Number(localStorage.getItem("pref_bufferTarget"));
+  const prefBandwidthCapMbps = Number(localStorage.getItem("pref_bandwidthCap")) || 0;
+  const shakaConfig = buildShakaConfig({
+    bufferTarget: rawBufferTarget,
+    bandwidthCapMbps: prefBandwidthCapMbps,
+    drmKeys: streamDrmKeysRef.current,
+    drmConfig: effectiveDrmConfig,
+  });
+
+  if (shakaConfig.drm) {
+    console.log("[SHAKA-DRM] Configured DRM:", {
+      scheme: effectiveDrmConfig?.scheme || "clearkey",
+      clearKeys: shakaConfig.drm.clearKeys ? Object.keys(shakaConfig.drm.clearKeys) : [],
+      servers: shakaConfig.drm.servers ? Object.keys(shakaConfig.drm.servers) : [],
+      robustness: effectiveDrmConfig?.robustnessTier || "auto",
+      usingLicenseProxy: !!effectiveDrmConfig?.useLicenseProxy,
+    });
+  }
+
+  let licenseRequests = 0;
+  let licenseRenewals = 0;
+  let lastLicenseLatencyMs: number | null = null;
+  let lastDrmError: string | null = null;
+  let recoveryInFlight = false;
+
+  const emitDiagnostics = (extra?: Partial<DrmDiagnosticsSnapshot>) => {
+    if (!onDrmDiagnosticsUpdate) return;
+    let drmInfo: any = null;
+    let rawKeyStatuses: Record<string, string> = {};
+    try {
+      drmInfo = (shakaPlayer as any).drmInfo?.() || null;
+      const ks = (shakaPlayer as any).getKeyStatuses?.();
+      if (ks && typeof ks === "object") {
+        rawKeyStatuses = { ...ks };
+      }
+    } catch { }
+
+    const activeScheme = effectiveDrmConfig?.scheme || (streamDrmKeysRef.current ? "clearkey" : "none");
+    const hasDrmContext =
+      activeScheme !== "none" ||
+      Boolean(drmInfo?.keySystem) ||
+      Object.keys(rawKeyStatuses).length > 0 ||
+      licenseRequests > 0;
+
+    if (!hasDrmContext && !extra) {
+      onDrmDiagnosticsUpdate(null);
+      return;
+    }
+
+    onDrmDiagnosticsUpdate({
+      scheme: activeScheme,
+      keySystem: drmInfo?.keySystem || null,
+      robustness:
+        drmInfo?.videoRobustness ||
+        effectiveDrmConfig?.robustnessTier ||
+        null,
+      keyStatuses: rawKeyStatuses,
+      licenseRequests,
+      licenseRenewals,
+      lastLicenseLatencyMs,
+      recoveryAttempts: drmRecoveryAttemptRef?.current || 0,
+      usingLicenseProxy: Boolean(effectiveDrmConfig?.useLicenseProxy),
+      lastError: lastDrmError,
+      ...(extra || {}),
+    });
+  };
+
+  shakaPlayer.configure(shakaConfig);
+  registerShakaNetworkingFilters(shakaPlayer, {
+    streamUrl: effectiveTargetUrl,
+    getReferer: () => loadedUrlInputRef.current || "",
+    getDrmConfig: () => streamDrmConfigRef?.current || effectiveDrmConfig,
+    onLicenseRequestSent: () => {
+      licenseRequests += 1;
+      if (licenseRequests > 1) licenseRenewals += 1;
+      if (isDrmRecoveringRef) isDrmRecoveringRef.current = true;
+      emitDiagnostics();
+    },
+    onLicenseResponseReceived: (latencyMs) => {
+      if (latencyMs !== null) lastLicenseLatencyMs = latencyMs;
+      if (isDrmRecoveringRef && !recoveryInFlight) {
+        isDrmRecoveringRef.current = false;
+      }
+      emitDiagnostics();
+    },
+  });
+
+  shakaPlayer.addEventListener("drmsessionupdate", () => {
+    emitDiagnostics();
+  });
+
+  const handleDrmRecovery = async (detail: any): Promise<boolean> => {
+    if (!detail) return false;
+    const currentConfig = streamDrmConfigRef?.current || effectiveDrmConfig;
+    const attempts = drmRecoveryAttemptRef?.current || 0;
+
+    const recovery = classifyShakaDrmError(detail, {
+      scheme: currentConfig?.scheme,
+      hasWidevineServer: Boolean(currentConfig?.servers?.[WIDEVINE_KEY_SYSTEM]),
+      hasPlayReadyServer: Boolean(currentConfig?.servers?.[PLAYREADY_KEY_SYSTEM]),
+      hasClearKeys: Boolean(
+        (currentConfig?.clearKeys && Object.keys(currentConfig.clearKeys).length > 0) ||
+        (streamDrmKeysRef.current && Object.keys(streamDrmKeysRef.current).length > 0)
+      ),
+      currentRobustnessTier: currentConfig?.robustnessTier || "auto",
+      usingLicenseProxy: Boolean(currentConfig?.useLicenseProxy),
+      recoveryAttemptCount: attempts,
+    });
+
+    if (recovery.action === "ignore") return false;
+    if (recoveryInFlight) return true;
+
+    lastDrmError = recovery.userMessage || recovery.reason;
+
+    if (recovery.action === "fatal-drm") {
+      if (isDrmRecoveringRef) isDrmRecoveringRef.current = false;
+      emitDiagnostics({ lastError: recovery.userMessage || recovery.reason });
+      console.error("[SHAKA-DRM] Fatal DRM error:", recovery.reason);
+      if (recovery.userMessage) {
+        setVideoTitle(recovery.userMessage);
+        onDrmFatalError?.(recovery.userMessage);
+      }
+      onFatalError();
+      return true;
+    }
+
+    recoveryInFlight = true;
+    if (drmRecoveryAttemptRef) {
+      drmRecoveryAttemptRef.current = attempts + 1;
+    }
+    if (isDrmRecoveringRef) {
+      isDrmRecoveringRef.current = true;
+    }
+
+    const savedTime = Number.isFinite(video.currentTime) && video.currentTime > 0
+      ? video.currentTime
+      : pendingRetrySeekTimeRef.current;
+    if (savedTime != null && Number.isFinite(savedTime)) {
+      pendingRetrySeekTimeRef.current = savedTime;
+    }
+
+    console.warn(`[SHAKA-DRM] Recovery action=${recovery.action}:`, recovery.reason);
+    setIsOnlineLoading(true);
+    setOnlineLoadingText(recovery.userMessage || "Recovering DRM...");
+    emitDiagnostics({
+      recoveryAttempts: drmRecoveryAttemptRef?.current || attempts + 1,
+      lastError: recovery.reason,
+    });
+
+    if (recovery.action === "license-refresh") {
+      try {
+        await shakaPlayer.unload(true);
+        if (isCancelled()) return true;
+        await shakaPlayer.load(effectiveTargetUrl, savedTime ?? undefined);
+        if (isDrmRecoveringRef) isDrmRecoveringRef.current = false;
+        recoveryInFlight = false;
+        lastDrmError = null;
+        setIsOnlineLoading(false);
+        setOnlineLoadingText("");
+        emitDiagnostics({ lastError: null });
+        if (!video.paused || autoPlayPendingRef.current) {
+          video.play().catch(() => { });
+        }
+        return true;
+      } catch (refreshErr) {
+        console.warn("[SHAKA-DRM] License refresh reload failed, escalating:", refreshErr);
+      }
+    }
+
+    const updatedConfig: DrmSessionConfig = {
+      ...(currentConfig || { scheme: "widevine" }),
+      ...(recovery.action === "license-proxy-fallback" ? { useLicenseProxy: true } : {}),
+      ...(recovery.action === "robustness-fallback" && recovery.nextRobustnessTier
+        ? { robustnessTier: recovery.nextRobustnessTier }
+        : {}),
+    };
+    if (streamDrmConfigRef) {
+      streamDrmConfigRef.current = updatedConfig;
+    }
+
+    try {
+      const destroyP = shakaPlayer.destroy().catch(() => { });
+      shakaDestroyPromiseRef.current = destroyP;
+      await destroyP;
+      if (shakaDestroyPromiseRef.current === destroyP) {
+        shakaDestroyPromiseRef.current = null;
+      }
+      if (shakaRef.current === shakaPlayer) {
+        shakaRef.current = null;
+      }
+    } catch { }
+
+    if (isCancelled()) return true;
+
+    await initializeShakaPlayer(params);
+    return true;
+  };
+
+  shakaPlayer.addEventListener("error", (event: any) => {
+    const detail = event.detail;
+    console.warn(isHls ? "[SHAKA] HLS Error:" : "[SHAKA] Error:", detail);
+
+    if (detail?.code === 3014) {
+      console.log(isHls ? "[SHAKA] Suppressed HLS CEA parsing error 3014 (non-fatal)" : "[SHAKA] Suppressed CEA parsing error 3014 (non-fatal)");
+      return;
+    }
+
+    if (detail?.severity === shaka.util.Error.Severity.CRITICAL) {
+      if (detail?.category === 6 || (detail?.category === 1 && streamDrmConfigRef?.current)) {
+        void handleDrmRecovery(detail).then((handled) => {
+          if (!handled) {
+            if (isDrmRecoveringRef) isDrmRecoveringRef.current = false;
+            onFatalError();
+          }
+        });
+        return;
+      }
+
+      if (isHls && !effectiveDrmConfig && (detail?.code === 4032 || detail?.category === 4)) {
+        fallbackHlsCodecToLiveRemux(
+          shakaPlayer,
+          targetUrl,
+          params,
+          "Critical content unsupported error (4032) mid-stream"
+        );
+        return;
+      }
+
+      if (!video.paused && video.readyState >= 3) {
+        console.log(
+          isHls
+            ? "[SHAKA] Suppressing critical HLS error — video is actively playing (readyState:"
+            : "[SHAKA] Suppressing critical error — video is actively playing (readyState:",
+          video.readyState,
+          ")"
+        );
+        return;
+      }
+      console.error(isHls ? "[SHAKA] Critical HLS error, triggering fallback." : "[SHAKA] Critical error, triggering fallback.");
+      if (isDrmRecoveringRef) isDrmRecoveringRef.current = false;
+      onFatalError();
+    }
+  });
+
+  shakaPlayer.addEventListener("buffering", (event: any) => {
+    if (event.buffering) {
+      if (!isRetryingStreamRef.current && !isDrmRecoveringRef?.current) setOnlineLoadingText("");
+      setIsOnlineLoading(true);
+    } else if (!youtubeQualitySwitchPendingRef.current && !isRetryingStreamRef.current && !recoveryInFlight) {
+      setIsOnlineLoading(false);
+    }
+  });
+
+  shakaPlayer.addEventListener("stalldetected", () => {
+    console.warn(isHls ? "[SHAKA-STALL] HLS stall detected — Shaka will auto-skip" : "[SHAKA-STALL] Stall detected — Shaka will auto-skip");
+    setIsOnlineLoading(true);
+    if (!isRetryingStreamRef.current && !isDrmRecoveringRef?.current) setOnlineLoadingText("");
+  });
+
+  shakaPlayer.addEventListener("gapjumped", () => {
+    console.log(isHls ? "[SHAKA-GAP] HLS gap jumped successfully" : "[SHAKA-GAP] Gap jumped successfully");
+  });
+
+  try {
+    if (!isHls && shakaDestroyPromiseRef.current) {
+      await shakaDestroyPromiseRef.current;
+      if (isCancelled()) {
+        shakaPlayer.destroy().catch(() => { });
+        return;
+      }
+    }
+
+    await shakaPlayer.attach(video);
+    if (isCancelled()) {
+      shakaPlayer.destroy().catch(() => { });
+      return;
+    }
+
+    let startTime: number | null | undefined = isHls ? undefined : null;
+    if (pendingRetrySeekTimeRef.current !== null) {
+      if (!isHls) {
+        startTime = pendingRetrySeekTimeRef.current;
+        pendingRetrySeekTimeRef.current = null;
+        console.log("[SHAKA] Restoring seek time to:", startTime);
+      } else if (Number.isFinite(pendingRetrySeekTimeRef.current) && pendingRetrySeekTimeRef.current > 0) {
+        startTime = pendingRetrySeekTimeRef.current;
+        pendingRetrySeekTimeRef.current = null;
+        console.log("[SHAKA-HLS] Loading from preserved seek time:", startTime);
+      } else {
+        pendingRetrySeekTimeRef.current = null;
+      }
+    }
+
+    await shakaPlayer.load(effectiveTargetUrl, startTime ?? undefined);
+    if (isCancelled()) {
+      shakaPlayer.destroy().catch(() => { });
+      return;
+    }
+
+    (shakaPlayer as any).setTextTrackVisibility?.(false);
+    shakaRef.current = shakaPlayer;
+    if (isDrmRecoveringRef) isDrmRecoveringRef.current = false;
+    emitDiagnostics({ lastError: null });
+
+    if (!isHls && autoPlayPendingRef.current) {
+      autoPlayPendingRef.current = false;
+      try {
+        const playPromise = video.play();
+        if (playPromise !== undefined) playPromise.catch(() => { });
+      } catch { }
+    }
+
+    if (shakaPlayer.isLive()) {
+      setIsYoutubeLive(true);
+    }
+    if (isHls) {
+      shakaPlayer.addEventListener("streaming", () => {
+        if (shakaPlayer.isLive()) setIsYoutubeLive(true);
+      });
+    }
+
+    const updateShakaQualities = () => {
+      try {
+        const tracks = shakaPlayer.getVariantTracks();
+        if (!tracks || tracks.length === 0) return;
+
+        const nativeLevelOptions = buildShakaQualityLevels(tracks, format);
+
+        if (
+          !preserveQualityOptionsRef.current ||
+          (!isYoutubeStreamRef.current && nativeLevelOptions.length > 1 && currentQualityLabelRef.current === "Auto")
+        ) {
+          if (nativeLevelOptions.length > 1) {
+            setQualityOptions([
+              { label: "Auto", value: "-1", isNativeDashLevel: true, levelIndex: -1, format },
+              ...nativeLevelOptions,
+            ] as any);
+            hasNativeMultiLevelQualityRef.current = true;
+            const currentExists = nativeLevelOptions.some(
+              (opt) => opt.value === selectedQualityValueRef.current
+            );
+            if (
+              !currentExists ||
+              selectedQualityValueRef.current === null ||
+              selectedQualityValueRef.current === "-1" ||
+              selectedQualityValueRef.current === "Default"
+            ) {
+              setQuality("Auto");
+              selectedQualityValueRef.current = "-1";
+            }
+          } else if (nativeLevelOptions.length === 1) {
+            const singleLabel = nativeLevelOptions[0].label;
+            const singleValue = nativeLevelOptions[0].value;
+            setQuality(singleLabel);
+            selectedQualityValueRef.current = singleValue;
+            hasNativeMultiLevelQualityRef.current = true;
+            setQualityOptions([
+              {
+                label: singleLabel,
+                value: singleValue,
+                isNativeDashLevel: true,
+                levelIndex: nativeLevelOptions[0].levelIndex,
+                format,
+              } as any,
+            ]);
+          }
+        }
+      } catch (e) {
+        console.warn(isHls ? "[SHAKA] Failed to extract HLS qualities:" : "[SHAKA] Failed to extract qualities:", e);
+      }
+    };
+
+    updateShakaQualities();
+
+    try {
+      const discoveredAudio = discoverShakaAudioTracks(
+        shakaPlayer.getVariantTracks(),
+        isHls ? "hls-audio" : "dash-audio",
+        cleanTrackName
+      );
+      if (!preserveAudioTracksRef.current && discoveredAudio.length > 0) {
+        setAvailableAudioTracks(discoveredAudio);
+        setAudioTrack(discoveredAudio[0].title);
+        setSelectedAudioTrackId(discoveredAudio[0].id);
+        console.log(
+          "[SHAKA-AUDIO] Discovered",
+          discoveredAudio.length,
+          isHls ? "HLS audio tracks:" : "audio tracks:",
+          discoveredAudio.map((t) => t.label)
+        );
+      }
+    } catch (e) {
+      console.warn(
+        isHls ? "[SHAKA-AUDIO] Failed to discover HLS audio tracks:" : "[SHAKA-AUDIO] Failed to discover audio tracks:",
+        e
+      );
+    }
+
+    try {
+      const textTracks = shakaPlayer.getTextTracks();
+      console.log(isHls ? "[SHAKA-TEXT] HLS text tracks:" : "[SHAKA-TEXT] Text tracks:", textTracks.length, textTracks);
+      if (textTracks.length > 0) {
+        const tTracks = discoverShakaTextTracks(textTracks, (lbl, lang) => formatTrackLabel(lbl, lang));
+        setAvailableTextTracks((prev) => {
+          const next = [...prev];
+          tTracks.forEach((t) => {
+            if (!next.some((e) => e.id === t.id)) next.push(t);
+          });
+          return next;
+        });
+      }
+    } catch (e) {
+      console.warn(
+        isHls ? "[SHAKA-TEXT] Failed to discover HLS text tracks:" : "[SHAKA-TEXT] Failed to discover text tracks:",
+        e
+      );
+    }
+
+    shakaPlayer.addEventListener("trackschanged", () => {
+      updateShakaQualities();
+      emitDiagnostics();
+    });
+
+    isRetryingStreamRef.current = false;
+    streamRetryAttemptRef.current = 0;
+    setIsOnlineLoading(false);
+    setOnlineLoadingText("");
+    if (stableVideoTitleRef.current) {
+      setVideoTitle(stableVideoTitleRef.current);
+    }
+
+    if (isHls) {
+      if (autoPlayPendingRef.current) {
+        autoPlayPendingRef.current = false;
+        try {
+          await video.play();
+        } catch { }
+      }
+      unfreezeFrame();
+    } else if (autoPlayPendingRef.current) {
+      try {
+        await video.play();
+      } catch {
+        /* user gesture may be needed */
+      }
+    }
+  } catch (err: any) {
+    if (isCancelled()) return;
+    console.error(isHls ? "[SHAKA] Failed to load HLS stream:" : "[SHAKA] Failed to load stream:", err);
+    if (err?.code) {
+      console.error("[SHAKA] Error code:", err.code, "category:", err.category);
+    }
+
+    if (err?.category === 6 || (err?.category === 1 && streamDrmConfigRef?.current)) {
+      const handled = await handleDrmRecovery(err);
+      if (handled) return;
+    }
+
+    if (isHls && !effectiveDrmConfig && (err?.code === 4032 || err?.category === 4)) {
+      fallbackHlsCodecToLiveRemux(
+        shakaPlayer,
+        targetUrl,
+        params,
+        "Stream codec unsupported by browser MSE (code 4032)"
+      );
+      return;
+    }
+
+    if (isDrmRecoveringRef) isDrmRecoveringRef.current = false;
+    onFatalError();
+  }
+}
