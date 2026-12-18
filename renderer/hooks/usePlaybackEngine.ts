@@ -4,6 +4,7 @@ import type shaka from "shaka-player";
 import { getElectronApi, resolveLocalFilePath } from "../electron-bridge";
 import type { SubtitleTrack } from "../subtitle-utils";
 import type { DrmDiagnosticsSnapshot, DrmSessionConfig } from "../playback/drm-config";
+import { shouldAttemptProtectedRefresh, isHlsMuxStreamUrl, withHlsMuxStartTime, getHlsMuxStartOffset, shouldLoadNativeVideoSrc, type ActiveQualityMeta } from "../playback-helpers";
 import { initializeShakaPlayer } from "../playback/shaka-player";
 
 export interface UsePlaybackEngineParams {
@@ -47,6 +48,8 @@ export interface UsePlaybackEngineParams {
   hasNativeMultiLevelQualityRef: MutableRefObject<boolean>;
   preserveAudioTracksRef: MutableRefObject<boolean>;
   isRemoteRemuxRef: MutableRefObject<boolean>;
+  activeQualityMetaRef?: MutableRefObject<ActiveQualityMeta | null>;
+  qualityRefreshAttemptedRef?: MutableRefObject<Set<string>>;
   setIsOnlineLoading: (loading: boolean) => void;
   setOnlineLoadingText: (text: string) => void;
   setIsPlaying: (playing: boolean) => void;
@@ -73,6 +76,7 @@ export interface UsePlaybackEngineParams {
   unfreezeFrame: (instant?: boolean) => void;
   onDrmDiagnosticsUpdate?: (snapshot: DrmDiagnosticsSnapshot | null) => void;
   onDrmFatalError?: (userMessage: string) => void;
+  onBeforeHlsMuxLoad?: (muxUrl: string, startSec: number, knownDurationSec?: number) => void;
 }
 
 export function usePlaybackEngine(params: UsePlaybackEngineParams) {
@@ -117,6 +121,8 @@ export function usePlaybackEngine(params: UsePlaybackEngineParams) {
     hasNativeMultiLevelQualityRef,
     preserveAudioTracksRef,
     isRemoteRemuxRef,
+    activeQualityMetaRef,
+    qualityRefreshAttemptedRef,
     setIsOnlineLoading,
     setOnlineLoadingText,
     setIsPlaying,
@@ -143,6 +149,7 @@ export function usePlaybackEngine(params: UsePlaybackEngineParams) {
     unfreezeFrame,
     onDrmDiagnosticsUpdate,
     onDrmFatalError,
+    onBeforeHlsMuxLoad,
   } = params;
 
   const drmRecoveryAttemptRef = useRef<number>(0);
@@ -241,6 +248,9 @@ export function usePlaybackEngine(params: UsePlaybackEngineParams) {
       if (!video || streamRetryUrlsRef.current.length === 0) return false;
 
       const currentVideoUrl = video.currentSrc || videoSrc;
+      if (currentVideoUrl && currentVideoUrl.includes("/proxy-hls-mux")) {
+        failedMuxUrlsRef.current.add(currentVideoUrl);
+      }
       while (streamRetryUrlsRef.current.length > 0) {
         const nextRetryUrl = streamRetryUrlsRef.current.shift();
         if (!nextRetryUrl || nextRetryUrl === currentVideoUrl) continue;
@@ -255,8 +265,16 @@ export function usePlaybackEngine(params: UsePlaybackEngineParams) {
         const compactLabel = kind === "backup" ? "Trying backup..." : "Retrying...";
 
         console.log(`[STREAM-RETRY] Attempt ${attempt}/${total}: ${nextRetryUrl}`);
-        pendingRetrySeekTimeRef.current = video.currentTime;
-        console.log("Saving seek time:", pendingRetrySeekTimeRef.current);
+        const existingMuxOffset = getHlsMuxStartOffset(currentVideoUrl);
+        const retryAt = existingMuxOffset + (Number.isFinite(video.currentTime) ? video.currentTime : 0);
+        const nextIsMux = isHlsMuxStreamUrl(nextRetryUrl);
+        const targetSrc = nextIsMux ? withHlsMuxStartTime(nextRetryUrl, retryAt) : nextRetryUrl;
+        pendingRetrySeekTimeRef.current = nextIsMux ? 0 : retryAt;
+        if (nextIsMux) {
+          const knownDur = !isHlsMuxStreamUrl(currentVideoUrl) && Number.isFinite(video.duration) && video.duration > 0 ? video.duration : undefined;
+          onBeforeHlsMuxLoad?.(targetSrc, getHlsMuxStartOffset(targetSrc), knownDur);
+        }
+        console.log("Saving seek time:", retryAt);
         if (
           !isHlsLikeUrl(nextRetryUrl) &&
           !isDashLikeUrl(nextRetryUrl) &&
@@ -277,23 +295,30 @@ export function usePlaybackEngine(params: UsePlaybackEngineParams) {
           setQuality("Auto");
         }
         isRetryingStreamRef.current = true;
+        isRemoteRemuxRef.current = false;
         setIsOnlineLoading(true);
         setOnlineLoadingText(compactLabel);
         setVideoTitle(compactLabel);
-        setVideoSrc(nextRetryUrl);
+        setVideoSrc(targetSrc);
         setAudioSrc(null);
         autoPlayPendingRef.current = true;
         if (!isHlsLikeUrl(nextRetryUrl) && !isDashLikeUrl(nextRetryUrl)) {
-          (async () => {
-            try {
-              if (shakaDestroyPromiseRef.current) await shakaDestroyPromiseRef.current;
-            } catch { }
-            if (videoRef.current) {
-              videoRef.current.src = nextRetryUrl;
-              videoRef.current.load();
-              tryAutoPlay();
-            }
-          })();
+          // If targetSrc changes the state value, the videoSrc effect loads it. Loading here
+          // too would abort the first request and kill the /proxy-hls-mux ffmpeg pipe.
+          if (targetSrc === videoSrc) {
+            (async () => {
+              try {
+                if (shakaDestroyPromiseRef.current) await shakaDestroyPromiseRef.current;
+              } catch { }
+              if (videoRef.current) {
+                videoRef.current.src = targetSrc;
+                videoRef.current.load();
+                tryAutoPlay();
+              }
+            })();
+          } else {
+            tryAutoPlay();
+          }
           return true;
         }
         tryAutoPlay();
@@ -322,7 +347,9 @@ export function usePlaybackEngine(params: UsePlaybackEngineParams) {
       }
 
       if (videoRef.current) {
-        pendingRetrySeekTimeRef.current = videoRef.current.currentTime;
+        const curSrc = videoRef.current.currentSrc || videoSrc;
+        pendingRetrySeekTimeRef.current =
+          getHlsMuxStartOffset(curSrc) + (Number.isFinite(videoRef.current.currentTime) ? videoRef.current.currentTime : 0);
         console.log("Saving seek time:", pendingRetrySeekTimeRef.current);
       }
 
@@ -332,6 +359,39 @@ export function usePlaybackEngine(params: UsePlaybackEngineParams) {
 
       if (retryNextStream("retry")) {
         return;
+      }
+
+      if (
+        !driveInputLike &&
+        activeQualityMetaRef?.current &&
+        qualityRefreshAttemptedRef?.current &&
+        shouldAttemptProtectedRefresh({
+          failedUrl: currentVideoUrl,
+          meta: activeQualityMetaRef.current,
+          attemptedUrls: qualityRefreshAttemptedRef.current,
+        })
+      ) {
+        const electron = getElectronApi();
+        if (electron) {
+          qualityRefreshAttemptedRef.current.add(currentVideoUrl);
+          const meta = activeQualityMetaRef.current;
+          if (videoRef.current) {
+            const curSrc = videoRef.current.currentSrc || videoSrc;
+            pendingRetrySeekTimeRef.current =
+              getHlsMuxStartOffset(curSrc) + (Number.isFinite(videoRef.current.currentTime) ? videoRef.current.currentTime : 0);
+          }
+          isRetryingStreamRef.current = true;
+          setIsOnlineLoading(true);
+          setOnlineLoadingText("Refreshing stream link...");
+          electron.ipcRenderer.send("refresh-stream-quality", {
+            sourcePageUrl: meta.sourcePageUrl,
+            targetLabel: meta.label,
+            targetHeight: meta.height,
+            failedUrl: currentVideoUrl,
+            currentTime: pendingRetrySeekTimeRef.current || 0,
+          });
+          return;
+        }
       }
 
       if (driveInputLike && !driveExtractorFallbackTriedRef.current) {
@@ -415,22 +475,26 @@ export function usePlaybackEngine(params: UsePlaybackEngineParams) {
 
       const wasRetrying = isRetryingStreamRef.current;
       isRetryingStreamRef.current = false;
+      unfreezeFrame(true);
       setIsOnlineLoading(false);
       setOnlineLoadingText("");
-      if (wasRetrying) {
+      if (wasRetrying || (error && /^https?:\/\//i.test(String(currentVideoUrl || '')))) {
         setIsPlaying(false);
         setVideoTitle("Stream unavailable");
-        if (!hasPlaybackStartedForSrcRef.current && !plPlayingEntryIdRef.current && loadedUrlInputRef.current) {
+        if (!plPlayingEntryIdRef.current && (loadedUrlInputRef.current || activeQualityMetaRef?.current?.sourcePageUrl)) {
           setScrapeFailedNotify({
-            url: loadedUrlInputRef.current,
-            reason: "No valid or playable media stream could be loaded.",
+            url: activeQualityMetaRef?.current?.sourcePageUrl || loadedUrlInputRef.current || currentVideoUrl,
+            reason: wasRetrying
+              ? "Stream link blocked or expired (HTTP 403/404)."
+              : "No valid or playable media stream could be loaded.",
           });
         }
       }
     },
-    [retryNextStream, triggerDeadStreamCheck, tryAutoPlay, videoSrc, isHlsSource, isDashSource, currentLocalFilePath]
+    [retryNextStream, triggerDeadStreamCheck, tryAutoPlay, unfreezeFrame, videoSrc, isHlsSource, isDashSource, currentLocalFilePath]
   );
 
+  const failedMuxUrlsRef = useRef<Set<string>>(new Set());
   const handleVideoErrorRef = useRef(handleVideoError);
   useEffect(() => {
     handleVideoErrorRef.current = handleVideoError;
@@ -473,9 +537,13 @@ export function usePlaybackEngine(params: UsePlaybackEngineParams) {
     hasPlaybackStartedForSrcRef.current = false;
     drmRecoveryAttemptRef.current = 0;
     if (isDrmRecoveringRef) isDrmRecoveringRef.current = false;
+    if (!videoSrc || !videoSrc.includes("/proxy-remux?")) {
+      isRemoteRemuxRef.current = false;
+    }
     clearDeadStreamTimer();
 
     if (!videoSrc) {
+      failedMuxUrlsRef.current.clear();
       onDrmDiagnosticsUpdate?.(null);
       suppressMediaErrorsUntilRef.current = Date.now() + 800;
       (async () => {
@@ -534,6 +602,36 @@ export function usePlaybackEngine(params: UsePlaybackEngineParams) {
         tryAutoPlay,
         unfreezeFrame,
         onFatalError: stableHandleVideoError,
+        onMissingAudioFallback: ({ targetUrl }) => {
+          const allOpts = [...baseHttpQualityOptionsRef.current, ...qualityOptionsRef.current];
+          const matchedOpt = allOpts.find((o: any) => o?.value === targetUrl && o?.muxFallbackUrl);
+          const candidateOpt =
+            matchedOpt ||
+            allOpts.find((o: any) => typeof o?.value === "string" && o.value.includes("/proxy-hls-mux?") && o.value !== targetUrl);
+          const muxUrl = String(matchedOpt?.muxFallbackUrl || candidateOpt?.value || "").trim();
+          if (!muxUrl || !muxUrl.includes("/proxy-hls-mux") || muxUrl === targetUrl || failedMuxUrlsRef.current.has(muxUrl)) {
+            return false;
+          }
+          const muxLabelOpt = allOpts.find((o: any) => o?.value === muxUrl) || candidateOpt;
+          if (baseHttpQualityOptionsRef.current.length > 0) {
+            qualityOptionsRef.current = baseHttpQualityOptionsRef.current;
+            setQualityOptions(baseHttpQualityOptionsRef.current);
+          }
+          if (muxLabelOpt?.label) {
+            setQuality(muxLabelOpt.label);
+            currentQualityLabelRef.current = muxLabelOpt.label;
+          }
+          const resumeAt = Number.isFinite(video.currentTime) && video.currentTime > 0 ? video.currentTime : 0;
+          const targetMuxUrl = withHlsMuxStartTime(muxUrl, resumeAt);
+          const knownDur = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : undefined;
+          onBeforeHlsMuxLoad?.(targetMuxUrl, getHlsMuxStartOffset(targetMuxUrl), knownDur);
+          selectedQualityValueRef.current = muxUrl;
+          pendingRetrySeekTimeRef.current = 0;
+          setAudioSrc(null);
+          autoPlayPendingRef.current = true;
+          setVideoSrc(targetMuxUrl);
+          return true;
+        },
         onDrmDiagnosticsUpdate,
         onDrmFatalError,
       });
@@ -547,14 +645,28 @@ export function usePlaybackEngine(params: UsePlaybackEngineParams) {
     // Native progressive stream: wait for any previous Shaka MSE/EME teardown before setting src
     onDrmDiagnosticsUpdate?.(null);
     (async () => {
+      const waitedForShaka = Boolean(shakaDestroyPromiseRef.current);
       if (shakaDestroyPromiseRef.current) {
         try {
           await shakaDestroyPromiseRef.current;
         } catch { }
       }
       if (cancelled || !videoRef.current) return;
-      videoRef.current.src = videoSrc;
-      videoRef.current.load();
+      const el = videoRef.current;
+      if (
+        shouldLoadNativeVideoSrc({
+          currentSrcAttr: el.getAttribute("src"),
+          nextSrc: videoSrc,
+          networkState: el.networkState,
+          waitedForShaka,
+        })
+      ) {
+        el.src = videoSrc;
+        el.load();
+      }
+      if (autoPlayPendingRef.current) {
+        tryAutoPlay();
+      }
     })();
 
     return () => {

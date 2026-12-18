@@ -80,7 +80,7 @@ export function buildShakaConfig({
     },
     abr: {
       enabled: true,
-      defaultBandwidthEstimate: 6_000_000,
+      defaultBandwidthEstimate: 20_000_000,
       switchInterval: 3,
       bandwidthUpgradeTarget: 0.85,
       bandwidthDowngradeTarget: 0.95,
@@ -98,12 +98,14 @@ export function buildShakaConfig({
         ignoreTextStreamFailures: true,
         ignoreImageStreamFailures: true,
         disableClosedCaptionsDetection: true,
-        sequenceMode: true,
+        // Keep timestamp (segments) mode so switching variants with clearBuffer=true
+        // places the new rendition at its media PTS instead of appending past the old buffer end.
+        sequenceMode: false,
       },
       defaultPresentationDelay: 10,
     },
     preferredVideo: [{ codec: "hvc1" }, { codec: "hev1" }, { codec: "av01" }, { codec: "avc1" }],
-    preferredAudio: [{ codec: "mp4a" }, { codec: "opus" }],
+    preferredAudio: [{ codec: "mp4a" }, { codec: "opus" }, { codec: "ec-3" }, { codec: "ac-3" }],
   };
 
   if (drmConfig) {
@@ -367,6 +369,130 @@ export function detectSegmentContentType(data: ArrayBuffer, currentContentType =
 }
 
 /**
+ * Returns true when a Shaka variant track carries an audio stream.
+ */
+export function shakaVariantHasAudio(track: any): boolean {
+  if (!track || typeof track !== "object") return false;
+  if (typeof track.audioCodec === "string" && track.audioCodec.trim() !== "") return true;
+  if (track.audioId !== null && track.audioId !== undefined) return true;
+  if (typeof track.audioBandwidth === "number" && track.audioBandwidth > 0) return true;
+  if (typeof track.channelsCount === "number" && track.channelsCount > 0) return true;
+  if (typeof track.audioMimeType === "string" && track.audioMimeType.trim() !== "") return true;
+  return false;
+}
+
+/**
+ * Picks the highest-resolution (then highest-bitrate) Shaka variant track,
+ * preferring tracks that contain audio over video-only variants and honoring
+ * an optional bandwidth ceiling in bits/sec.
+ */
+export function pickHighestShakaVariant(variantTracks: any[], maxBandwidthBits = Infinity): any | null {
+  if (!Array.isArray(variantTracks) || variantTracks.length === 0) return null;
+  const withAudio = variantTracks.filter(shakaVariantHasAudio);
+  const audioPool = withAudio.length > 0 ? withAudio : variantTracks;
+  const hasCap = Number.isFinite(maxBandwidthBits) && maxBandwidthBits > 0;
+  let pool = audioPool;
+  if (hasCap) {
+    const withinCap = audioPool.filter((t) => {
+      const bw = Number(t?.bandwidth || t?.videoBandwidth || 0);
+      return bw <= 0 || bw <= maxBandwidthBits;
+    });
+    if (withinCap.length > 0) {
+      pool = withinCap;
+    } else {
+      return audioPool.reduce((lowest, candidate) => {
+        if (!lowest) return candidate;
+        const lowBw = Number(lowest?.bandwidth || lowest?.videoBandwidth || Infinity);
+        const candBw = Number(candidate?.bandwidth || candidate?.videoBandwidth || Infinity);
+        if (candBw !== lowBw) return candBw < lowBw ? candidate : lowest;
+        const lowH = Number(lowest?.height || 0);
+        const candH = Number(candidate?.height || 0);
+        return candH < lowH ? candidate : lowest;
+      }, null as any);
+    }
+  }
+  return pool.reduce((best, candidate) => {
+    if (!best) return candidate;
+    const bestH = Number(best?.height || 0);
+    const candH = Number(candidate?.height || 0);
+    if (candH !== bestH) return candH > bestH ? candidate : best;
+    const bestBw = Number(best?.bandwidth || best?.videoBandwidth || 0);
+    const candBw = Number(candidate?.bandwidth || candidate?.videoBandwidth || 0);
+    if (candBw !== bestBw) return candBw > bestBw ? candidate : best;
+    return best;
+  }, null as any);
+}
+
+/**
+ * Selects a Shaka variant track for a requested quality (by track id or target height)
+ * while preserving the currently active audio rendition when multiple audio tracks exist.
+ */
+export function pickShakaVariantForQuality(
+  variantTracks: any[],
+  options: {
+    targetId?: string | number | null;
+    targetHeight?: number | null;
+    activeTrack?: any | null;
+  }
+): any | null {
+  if (!Array.isArray(variantTracks) || variantTracks.length === 0) return null;
+  const active = options.activeTrack || variantTracks.find((t: any) => t?.active) || null;
+  const exactById =
+    options.targetId !== undefined && options.targetId !== null && String(options.targetId) !== ""
+      ? variantTracks.find((t: any) => String(t?.id) === String(options.targetId)) || null
+      : null;
+
+  const desiredHeight =
+    Number(options.targetHeight || 0) > 0
+      ? Number(options.targetHeight)
+      : Number(exactById?.height || 0);
+  const desiredVideoBw = Number(exactById?.videoBandwidth || exactById?.bandwidth || 0);
+
+  let candidates =
+    desiredHeight > 0
+      ? variantTracks.filter((t: any) => Number(t?.height || 0) === desiredHeight)
+      : [];
+  if (candidates.length === 0 && exactById) return exactById;
+  if (candidates.length === 0) return null;
+
+  // If the caller picked a specific bitrate tier of a duplicated height, keep that tier when available.
+  if (exactById && desiredVideoBw > 0) {
+    const sameBw = candidates.filter(
+      (t: any) => Number(t?.videoBandwidth || t?.bandwidth || 0) === desiredVideoBw
+    );
+    if (sameBw.length > 0) candidates = sameBw;
+  }
+
+  const activeHasAudio = shakaVariantHasAudio(active);
+  const activeAudioId = active?.audioId ?? null;
+  const activeLang = String(active?.language || "").toLowerCase();
+  const activeChannels = Number(active?.channelsCount || 0);
+  const activeAudioCodec = String(active?.audioCodec || "").toLowerCase();
+  const activeAudioRoles = Array.isArray(active?.audioRoles) ? active.audioRoles.join(",") : "";
+
+  const score = (t: any): number => {
+    let s = 0;
+    if (shakaVariantHasAudio(t)) s += 1000;
+    if (activeHasAudio) {
+      if (activeAudioId !== null && t?.audioId === activeAudioId) s += 500;
+      if (activeLang && String(t?.language || "").toLowerCase() === activeLang) s += 200;
+      if (activeAudioRoles && Array.isArray(t?.audioRoles) && t.audioRoles.join(",") === activeAudioRoles) s += 100;
+      if (activeChannels > 0 && Number(t?.channelsCount || 0) === activeChannels) s += 50;
+      if (activeAudioCodec && String(t?.audioCodec || "").toLowerCase() === activeAudioCodec) s += 25;
+    }
+    if (!/av0?1/i.test(String(t?.videoCodec || t?.codecs || ""))) s += 10;
+    if (exactById && t?.id === exactById.id) s += 5;
+    return s;
+  };
+
+  return candidates.slice().sort((a: any, b: any) => {
+    const diff = score(b) - score(a);
+    if (diff !== 0) return diff;
+    return Number(b?.bandwidth || b?.videoBandwidth || 0) - Number(a?.bandwidth || a?.videoBandwidth || 0);
+  })[0];
+}
+
+/**
  * Extracts deduplicated, height/bitrate-sorted quality options from Shaka variant tracks.
  */
 export function buildShakaQualityLevels(
@@ -380,7 +506,8 @@ export function buildShakaQualityLevels(
     const h = t.height || 0;
     const vb = t.videoBandwidth || t.bandwidth || 0;
     const key = `${h}-${vb}`;
-    if (!seen.has(key)) {
+    const existing = seen.get(key);
+    if (!existing || (!shakaVariantHasAudio(existing) && shakaVariantHasAudio(t))) {
       seen.set(key, t);
     }
   }
@@ -438,6 +565,7 @@ export function discoverShakaAudioTracks(
 
   const audioMap = new Map<string, ShakaAudioTrackOption>();
   for (const v of variantTracks) {
+    if (!shakaVariantHasAudio(v)) continue;
     const codecBase = (v.audioCodec || "").split(".")[0].toLowerCase();
     const roles = ((v as any).audioRoles || []).slice().sort().join(",");
     const key = `${v.language ?? "und"}-${v.channelsCount ?? 0}-${codecBase}-${roles}-${v.label || ""}`;
@@ -483,6 +611,104 @@ export function discoverShakaAudioTracks(
   }
 
   return Array.from(audioMap.values());
+}
+
+/**
+ * Selects a Shaka variant track matching a requested audio track (by audioId,
+ * language, role, label, channel count) while preserving the currently active
+ * video height and preferring non-AV1 codecs. Works cleanly on Shaka 5.x where
+ * `selectAudioLanguage` was removed.
+ */
+export function pickShakaVariantForAudio(
+  variantTracks: any[],
+  target: {
+    audioId?: number | string | null;
+    language?: string | null;
+    role?: string | null;
+    channelsCount?: number | null;
+    label?: string | null;
+  },
+  activeTrack?: any | null
+): any | null {
+  if (!Array.isArray(variantTracks) || variantTracks.length === 0) return null;
+  const active = activeTrack || variantTracks.find((t: any) => t?.active) || null;
+  const activeHeight = Number(active?.height || 0);
+  const activeVideoBw = Number(active?.videoBandwidth || active?.bandwidth || 0);
+
+  const wantAudioId = target.audioId !== undefined && target.audioId !== null ? String(target.audioId) : null;
+  const wantLang = String(target.language || "").toLowerCase();
+  const wantRole = String(target.role || "").toLowerCase();
+  const wantChannels = Number(target.channelsCount || 0);
+  const wantLabel = String(target.label || "").trim().toLowerCase();
+
+  const scoreAudio = (t: any): number => {
+    if (!shakaVariantHasAudio(t)) return -1;
+    let s = 0;
+    if (wantAudioId !== null && t?.audioId !== undefined && t?.audioId !== null && String(t.audioId) === wantAudioId) {
+      s += 1000;
+    }
+    const tLang = String(t?.language || "und").toLowerCase();
+    if (wantLang && wantLang !== "und" && tLang === wantLang) s += 400;
+    const tRoles = Array.isArray(t?.audioRoles) ? t.audioRoles.map((r: any) => String(r).toLowerCase()) : [];
+    if (wantRole && tRoles.includes(wantRole)) s += 200;
+    if (wantChannels > 0 && Number(t?.channelsCount || 0) === wantChannels) s += 100;
+    const tLabel = String(t?.label || "").trim().toLowerCase();
+    if (wantLabel && tLabel && tLabel === wantLabel) s += 150;
+    return s;
+  };
+
+  let bestAudioScore = -1;
+  for (const t of variantTracks) {
+    const s = scoreAudio(t);
+    if (s > bestAudioScore) bestAudioScore = s;
+  }
+  if (bestAudioScore <= 0) return null;
+
+  const matching = variantTracks.filter((t) => scoreAudio(t) === bestAudioScore);
+  return matching.slice().sort((a: any, b: any) => {
+    const aSameH = activeHeight > 0 && Number(a?.height || 0) === activeHeight ? 1 : 0;
+    const bSameH = activeHeight > 0 && Number(b?.height || 0) === activeHeight ? 1 : 0;
+    if (bSameH !== aSameH) return bSameH - aSameH;
+    const aAv1 = /av0?1/i.test(String(a?.videoCodec || "")) ? 1 : 0;
+    const bAv1 = /av0?1/i.test(String(b?.videoCodec || "")) ? 1 : 0;
+    if (aAv1 !== bAv1) return aAv1 - bAv1;
+    if (activeVideoBw > 0) {
+      const aDiff = Math.abs(Number(a?.videoBandwidth || a?.bandwidth || 0) - activeVideoBw);
+      const bDiff = Math.abs(Number(b?.videoBandwidth || b?.bandwidth || 0) - activeVideoBw);
+      if (aDiff !== bDiff) return aDiff - bDiff;
+    }
+    return (
+      Number(b?.height || 0) - Number(a?.height || 0) ||
+      Number(b?.bandwidth || b?.videoBandwidth || 0) - Number(a?.bandwidth || a?.videoBandwidth || 0)
+    );
+  })[0];
+}
+
+/**
+ * Finds the discovered audio-track UI option corresponding to an active Shaka variant track.
+ */
+export function findMatchingShakaAudioTrack(
+  discoveredAudio: ShakaAudioTrackOption[],
+  variant: any | null | undefined
+): ShakaAudioTrackOption | null {
+  if (!Array.isArray(discoveredAudio) || discoveredAudio.length === 0 || !variant) return null;
+  if (variant.audioId !== undefined && variant.audioId !== null) {
+    const byId = discoveredAudio.find((t) => t.audioId !== undefined && t.audioId !== null && String(t.audioId) === String(variant.audioId));
+    if (byId) return byId;
+  }
+  const vLang = String(variant.language || "und").toLowerCase();
+  const vChannels = Number(variant.channelsCount || 0);
+  const vRoles = Array.isArray(variant.audioRoles) ? variant.audioRoles.slice().sort().join(",") : "";
+  return (
+    discoveredAudio.find((t) => {
+      if (String(t.language || "und").toLowerCase() !== vLang) return false;
+      if (vChannels > 0 && Number(t.channelsCount || 0) !== vChannels) return false;
+      const tRoles = Array.isArray(t.audioRoles) ? t.audioRoles.slice().sort().join(",") : "";
+      return tRoles === vRoles;
+    }) ||
+    discoveredAudio.find((t) => String(t.language || "und").toLowerCase() === vLang) ||
+    null
+  );
 }
 
 /**

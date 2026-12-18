@@ -16,6 +16,9 @@ export interface PlayerAlertModalsProps {
 
   ytdlpRateLimitNotify: boolean;
   onCloseRateLimit: () => void;
+
+  restrictedMediaNotify?: { title?: string; message: string; url?: string } | null;
+  onCloseRestrictedMedia?: () => void;
 }
 
 export const PlayerAlertModals: React.FC<PlayerAlertModalsProps> = ({
@@ -30,6 +33,8 @@ export const PlayerAlertModals: React.FC<PlayerAlertModalsProps> = ({
   onRetryScrapeFailed,
   ytdlpRateLimitNotify,
   onCloseRateLimit,
+  restrictedMediaNotify,
+  onCloseRestrictedMedia,
 }) => {
   return (
     <>
@@ -119,6 +124,42 @@ export const PlayerAlertModals: React.FC<PlayerAlertModalsProps> = ({
                 Skip to Next
               </button>
             )}
+          </div>
+        </div>
+      </div>
+
+      {/* ── Restricted Media Notification Modal (Dead Stream UI style) ── */}
+      <div
+        className={`fixed inset-0 z-[1000] flex items-center justify-center ${restrictedMediaNotify ? "pointer-events-auto" : "pointer-events-none"}`}
+      >
+        <div
+          className={`absolute inset-0 transition-all duration-300 ease-out ${restrictedMediaNotify
+            ? "bg-black/60 opacity-100"
+            : "bg-transparent opacity-0 pointer-events-none"}`}
+          onClick={onCloseRestrictedMedia}
+        ></div>
+
+        <div
+          className={`glass-panel relative z-10 mx-4 w-full max-w-[480px] shadow-2xl shadow-black/50 transition-all duration-300 ease-out ${restrictedMediaNotify ? "scale-100 opacity-100" : "scale-95 opacity-0"} flex flex-col p-8`}
+        >
+          <div className="flex items-center justify-center gap-2.5 mb-4">
+            <AlertCircle className="w-5 h-5 text-white" />
+            <h3 className="text-lg font-medium text-white tracking-wide m-0 leading-none mt-1">
+              {restrictedMediaNotify?.title || "Restricted Content"}
+            </h3>
+          </div>
+
+          <p className="text-center text-[13px] text-white/70 leading-relaxed m-0 px-2 mb-8 max-w-[90%] mx-auto">
+            {restrictedMediaNotify?.message || "This content is restricted and cannot be played without authentication."}
+          </p>
+
+          <div className="flex justify-center gap-6 w-full">
+            <button
+              className="py-2.5 px-8 text-sm font-medium text-white/80 hover:text-white bg-white/10 hover:bg-white/20 rounded-full transition-colors border-none cursor-pointer"
+              onClick={onCloseRestrictedMedia}
+            >
+              Dismiss
+            </button>
           </div>
         </div>
       </div>

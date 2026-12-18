@@ -81,6 +81,9 @@ function createYtdlpExtractor({
         if (lastErrClass.isRateLimit) {
           lastError.isRateLimit = true;
         }
+        if (lastErrClass.isRestricted) {
+          lastError.isRestricted = true;
+        }
         const stderrLine = String(error?.stderr || '')
           .split(/\r?\n/)
           .map((l) => l.trim())
@@ -91,6 +94,12 @@ function createYtdlpExtractor({
         if (lastErrClass.isFatalUnavailable) {
           break;
         }
+        if (lastErrClass.isRestricted) {
+          const hasCookieProfileLeft = profiles.slice(i + 1).some((p) => p.name === 'user-cookies-file');
+          if (!hasCookieProfileLeft) {
+            break;
+          }
+        }
         if (lastErrClass.isRateLimit && i > 0) {
           break;
         }
@@ -98,7 +107,13 @@ function createYtdlpExtractor({
     }
 
     // Self-heal: if extraction failed due to non-fatal extractor breakage and a newer yt-dlp release exists, update and retry once
-    if (sessionId === currentExtractionSessionId && lastErrClass && !lastErrClass.isFatalUnavailable && !lastErrClass.isRateLimit) {
+    if (
+      sessionId === currentExtractionSessionId &&
+      lastErrClass &&
+      !lastErrClass.isFatalUnavailable &&
+      !lastErrClass.isRateLimit &&
+      !lastErrClass.isRestricted
+    ) {
       try {
         const upd = await ytDlpManager.triggerImmediateUpdate();
         if (upd?.updated && !upd?.pending && sessionId === currentExtractionSessionId) {

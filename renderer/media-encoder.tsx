@@ -21,6 +21,47 @@ import {
 } from "./icons";
 import { CustomSelect } from "./custom-select";
 import { getElectronApi } from "./electron-bridge";
+import {
+  PRESETS,
+  PRESET_CATEGORIES,
+  VIDEO_CODECS,
+  VIDEO_PRESETS,
+  H264_PROFILE_OPTIONS,
+  H265_PROFILE_OPTIONS,
+  AUDIO_CODECS,
+  AUDIO_BITRATES,
+  SAMPLE_RATES,
+  CHANNEL_OPTIONS,
+  CODEC_SAMPLE_RATES,
+  CODEC_MAX_CHANNELS,
+  LOSSLESS_AUDIO_CODECS,
+  CONTAINERS,
+  AUDIO_ONLY_CONTAINER_SET,
+  CONTAINER_VIDEO_COMPAT,
+  CONTAINER_AUDIO_COMPAT,
+  VIDEO_CODEC_CONTAINERS,
+  HW_VIDEO_CONTAINERS,
+  SUBTITLE_MODES,
+  SUBTITLE_LANGUAGES,
+  isHardwareCodec,
+  supportsVideoPreset,
+  supportsVideoQualityMode,
+  getAllowedPixFmtsForCodec,
+  getDefaultPixFmtForCodec,
+  getPixFmtOptionsForCodec,
+  reconcileVideoProfileWithPixFmt,
+  clampSampleRateForCodec,
+  clampChannelsForCodec,
+  pickMostSuitableContainer,
+  sanitizeOutputFilename,
+  canSoftcodeSubtitles,
+  canBurnSubtitles,
+  clampHwQuality,
+  validateEncoderState,
+  buildConversionJob,
+  type ConversionPreset,
+  type ConversionJob,
+} from "./encoder/encoder-options";
 
 
 // ── Marquee Pill for Long Text ──
@@ -110,67 +151,6 @@ interface ProbeResult {
   chapters?: any[];
 }
 
-interface ConversionPreset {
-  id: string;
-  name: string;
-  category: 'general' | 'audio' | 'remux' | 'device' | 'web' | 'pro';
-  container: string;
-  video: {
-    codec: string;
-    preset?: string;
-    crf?: number;
-    bitrate?: string;
-    pixFmt?: string;
-    height?: number;
-    width?: number;
-    fps?: number;
-    qscale?: number;
-    profile?: string;
-  } | null; // null for audio-only
-  audio: {
-    codec: string;
-    bitrate?: string;
-    sampleRate?: number;
-    channels?: number;
-  } | null; // null for gif
-  subtitle: 'copy' | 'burn' | 'discard';
-}
-
-interface ConversionJob {
-  id: string;
-  inputPath: string;
-  outputPath: string;
-  container: string;
-  duration: number;
-  video: {
-    codec: string;
-    preset?: string;
-    crf?: number;
-    bitrate?: string;
-    pixFmt?: string;
-    height?: number;
-    width?: number;
-    fps?: number;
-    qscale?: number;
-    profile?: string;
-  } | null;
-  audio: {
-    codec: string;
-    bitrate?: string;
-    sampleRate?: number;
-    channels?: number;
-  } | null;
-  subtitle?: {
-    mode: 'copy' | 'burn' | 'discard';
-    track?: number;
-    externalPath?: string;
-    language?: string;
-    title?: string;
-  };
-  trim?: { start: number; end: number };
-  extraArgs?: string[];
-}
-
 interface JobProgress {
   percent: number;
   frame: number;
@@ -193,475 +173,6 @@ interface QueueItem {
   outputSize?: number;
   job: ConversionJob;
 }
-
-
-// ── Built-in Presets ──
-
-const PRESETS: ConversionPreset[] = [
-  // ─── General / Compatible ───
-  {
-    id: 'mp4-h264-aac-source',
-    name: 'MP4 H.264 + AAC (Source Resolution)',
-    category: 'general',
-    container: 'mp4',
-    video: { codec: 'libx264', preset: 'medium', crf: 23, pixFmt: 'yuv420p' },
-    audio: { codec: 'aac', bitrate: '192k', sampleRate: 48000, channels: 2 },
-    subtitle: 'discard',
-  },
-  {
-    id: 'mp4-h265-aac',
-    name: 'MP4 H.265/HEVC + AAC',
-    category: 'general',
-    container: 'mp4',
-    video: { codec: 'libx265', preset: 'medium', crf: 28, pixFmt: 'yuv420p' },
-    audio: { codec: 'aac', bitrate: '192k', sampleRate: 48000, channels: 2 },
-    subtitle: 'discard',
-  },
-  {
-    id: 'mkv-h265-opus',
-    name: 'MKV H.265 + Opus',
-    category: 'general',
-    container: 'mkv',
-    video: { codec: 'libx265', preset: 'medium', crf: 24 },
-    audio: { codec: 'libopus', bitrate: '128k', sampleRate: 48000, channels: 2 },
-    subtitle: 'copy',
-  },
-  {
-    id: 'webm-vp9-opus',
-    name: 'WebM VP9 + Opus',
-    category: 'general',
-    container: 'webm',
-    video: { codec: 'libvpx-vp9', crf: 31 },
-    audio: { codec: 'libopus', bitrate: '128k', sampleRate: 48000, channels: 2 },
-    subtitle: 'discard',
-  },
-  {
-    id: 'webm-av1-opus',
-    name: 'WebM AV1 + Opus',
-    category: 'general',
-    container: 'webm',
-    video: { codec: 'libaom-av1', crf: 30 },
-    audio: { codec: 'libopus', bitrate: '128k', sampleRate: 48000, channels: 2 },
-    subtitle: 'discard',
-  },
-  {
-    id: 'avi-xvid-mp3',
-    name: 'AVI Xvid + MP3',
-    category: 'general',
-    container: 'avi',
-    video: { codec: 'libxvid', qscale: 4 },
-    audio: { codec: 'libmp3lame', bitrate: '192k', sampleRate: 48000, channels: 2 },
-    subtitle: 'discard',
-  },
-
-  // ─── Quick Re-Container (No Re-encode) ───
-  {
-    id: 'remux-mp4',
-    name: 'Remux -> MP4',
-    category: 'remux',
-    container: 'mp4',
-    video: { codec: 'copy' },
-    audio: { codec: 'copy' },
-    subtitle: 'discard',
-  },
-  {
-    id: 'remux-mkv',
-    name: 'Remux -> MKV',
-    category: 'remux',
-    container: 'mkv',
-    video: { codec: 'copy' },
-    audio: { codec: 'copy' },
-    subtitle: 'copy',
-  },
-  {
-    id: 'remux-webm',
-    name: 'Remux -> WebM',
-    category: 'remux',
-    container: 'webm',
-    video: { codec: 'copy' },
-    audio: { codec: 'copy' },
-    subtitle: 'discard',
-  },
-  {
-    id: 'remux-mov',
-    name: 'Remux -> MOV',
-    category: 'remux',
-    container: 'mov',
-    video: { codec: 'copy' },
-    audio: { codec: 'copy' },
-    subtitle: 'discard',
-  },
-
-  // ─── Audio-Only Extraction & Conversion ───
-  {
-    id: 'extract-mp3',
-    name: 'Extract to MP3 (320k)',
-    category: 'audio',
-    container: 'mp3',
-    video: null,
-    audio: { codec: 'libmp3lame', bitrate: '320k', sampleRate: 48000, channels: 2 },
-    subtitle: 'discard',
-  },
-  {
-    id: 'extract-flac',
-    name: 'Extract to FLAC',
-    category: 'audio',
-    container: 'flac',
-    video: null,
-    audio: { codec: 'flac', sampleRate: 48000 },
-    subtitle: 'discard',
-  },
-  {
-    id: 'extract-aac',
-    name: 'Extract to AAC (256k)',
-    category: 'audio',
-    container: 'm4a',
-    video: null,
-    audio: { codec: 'aac', bitrate: '256k', sampleRate: 48000, channels: 2 },
-    subtitle: 'discard',
-  },
-  {
-    id: 'extract-opus',
-    name: 'Extract to Opus (128k)',
-    category: 'audio',
-    container: 'ogg',
-    video: null,
-    audio: { codec: 'libopus', bitrate: '128k', sampleRate: 48000, channels: 2 },
-    subtitle: 'discard',
-  },
-  {
-    id: 'extract-wav',
-    name: 'Extract to WAV',
-    category: 'audio',
-    container: 'wav',
-    video: null,
-    audio: { codec: 'pcm_s16le', sampleRate: 48000, channels: 2 },
-    subtitle: 'discard',
-  },
-  {
-    id: 'extract-alac',
-    name: 'Extract to ALAC',
-    category: 'audio',
-    container: 'm4a',
-    video: null,
-    audio: { codec: 'alac', sampleRate: 48000, channels: 2 },
-    subtitle: 'discard',
-  },
-
-  // ─── Web / Social ───
-  {
-    id: 'web-youtube',
-    name: 'YouTube Upload',
-    category: 'web',
-    container: 'mp4',
-    video: { codec: 'libx264', preset: 'slow', crf: 18, pixFmt: 'yuv420p', profile: 'high' },
-    audio: { codec: 'aac', bitrate: '320k', sampleRate: 48000, channels: 2 },
-    subtitle: 'discard',
-  },
-  {
-    id: 'web-twitter',
-    name: 'Twitter / X',
-    category: 'web',
-    container: 'mp4',
-    video: { codec: 'libx264', preset: 'medium', crf: 23, pixFmt: 'yuv420p', height: 1080 },
-    audio: { codec: 'aac', bitrate: '128k', sampleRate: 48000, channels: 2 },
-    subtitle: 'discard',
-  },
-  {
-    id: 'web-instagram',
-    name: 'Instagram',
-    category: 'web',
-    container: 'mp4',
-    video: { codec: 'libx264', preset: 'medium', crf: 23, pixFmt: 'yuv420p', height: 1080 },
-    audio: { codec: 'aac', bitrate: '128k', sampleRate: 48000, channels: 2 },
-    subtitle: 'discard',
-  },
-  {
-    id: 'web-gif',
-    name: 'GIF (Animated)',
-    category: 'web',
-    container: 'gif',
-    video: { codec: 'gif', fps: 15, height: 480 },
-    audio: null,
-    subtitle: 'discard',
-  },
-
-  // ─── Pro / Archive ───
-  {
-    id: 'pro-prores',
-    name: 'ProRes 422 HQ',
-    category: 'pro',
-    container: 'mov',
-    video: { codec: 'prores_ks', profile: '3' },
-    audio: { codec: 'pcm_s16le', sampleRate: 48000, channels: 2 },
-    subtitle: 'discard',
-  },
-  {
-    id: 'pro-dnxhr',
-    name: 'DNxHR HQ',
-    category: 'pro',
-    container: 'mxf',
-    video: { codec: 'dnxhd', profile: 'dnxhr_hq', pixFmt: 'yuv422p' },
-    audio: { codec: 'pcm_s16le', sampleRate: 48000, channels: 2 },
-    subtitle: 'discard',
-  },
-  {
-    id: 'pro-ffv1',
-    name: 'FFV1 Lossless',
-    category: 'pro',
-    container: 'mkv',
-    video: { codec: 'ffv1' },
-    audio: { codec: 'flac', sampleRate: 48000, channels: 2 },
-    subtitle: 'copy',
-  },
-  {
-    id: 'pro-lossless-h264',
-    name: 'Lossless H.264',
-    category: 'pro',
-    container: 'mkv',
-    video: { codec: 'libx264', preset: 'ultrafast', crf: 0 },
-    audio: { codec: 'flac', sampleRate: 48000, channels: 2 },
-    subtitle: 'copy',
-  },
-];
-
-const PRESET_CATEGORIES = [
-  { key: 'general', label: 'General' },
-  { key: 'remux', label: 'Remux' },
-  { key: 'audio', label: 'Audio' },
-  { key: 'web', label: 'Web' },
-  { key: 'pro', label: 'Pro' },
-] as const;
-
-
-// ── Video/Audio codec options ──
-
-const VIDEO_CODECS = [
-  { value: 'copy', label: 'Copy (No Re-encode)' },
-  { value: 'libx264', label: 'H.264 (x264)' },
-  { value: 'libx265', label: 'H.265/HEVC (x265)' },
-  { value: 'libvpx-vp9', label: 'VP9' },
-  { value: 'libaom-av1', label: 'AV1 (AOMedia Video 1)' },
-  { value: 'prores_ks', label: 'Apple ProRes' },
-  { value: 'dnxhd', label: 'Avid DNxHD' },
-  { value: 'ffv1', label: 'FFV1 Lossless' },
-  { value: 'gif', label: 'GIF (Animated)' },
-  { value: 'libxvid', label: 'Xvid (MPEG-4)' },
-  { value: 'none', label: 'No Video' },
-];
-
-const VIDEO_PRESETS = [
-  'ultrafast', 'superfast', 'veryfast', 'faster', 'fast',
-  'medium', 'slow', 'slower', 'veryslow',
-];
-
-const AUDIO_CODECS = [
-  { value: 'copy', label: 'Copy (No Re-encode)' },
-  { value: 'aac', label: 'AAC' },
-  { value: 'libmp3lame', label: 'MP3' },
-  { value: 'libopus', label: 'Opus' },
-  { value: 'flac', label: 'FLAC (Lossless)' },
-  { value: 'ac3', label: 'AC-3' },
-  { value: 'pcm_s16le', label: 'PCM (Uncompressed)' },
-  { value: 'alac', label: 'ALAC (Apple Lossless)' },
-  { value: 'none', label: 'No Audio' },
-];
-
-const AUDIO_BITRATES = ['64k', '96k', '128k', '160k', '192k', '256k', '320k'];
-const SAMPLE_RATES = [22050, 44100, 48000, 96000];
-const CHANNEL_OPTIONS = [
-  { value: 1, label: 'Mono' },
-  { value: 2, label: 'Stereo' },
-  { value: 6, label: '5.1 Surround' },
-];
-
-/** Sample rates supported by each audio codec. If a codec is not listed, all rates are valid. */
-const CODEC_SAMPLE_RATES: Record<string, number[]> = {
-  libopus: [8000, 12000, 16000, 24000, 48000],
-  // Most other codecs support all common rates
-};
-
-const CONTAINERS = ['mp4', 'mkv', 'webm', 'mov', 'avi', 'ts', 'mp3', 'flac', 'm4a', 'ogg', 'wav', 'gif', 'mxf'];
-
-
-// ── Codec / Container Compatibility Matrix ──
-
-/** Which video codecs are allowed in each container */
-const CONTAINER_VIDEO_COMPAT: Record<string, string[]> = {
-  mp4: ['copy', 'libx264', 'libx265', 'libaom-av1', 'none'],
-  mkv: ['copy', 'libx264', 'libx265', 'libvpx-vp9', 'libaom-av1', 'ffv1', 'libxvid', 'prores_ks', 'dnxhd', 'none'],
-  webm: ['copy', 'libvpx-vp9', 'libaom-av1', 'none'],
-  mov: ['copy', 'libx264', 'libx265', 'prores_ks', 'dnxhd', 'none'],
-  avi: ['copy', 'libx264', 'libxvid', 'none'],
-  ts: ['copy', 'libx264', 'libx265', 'none'],
-  gif: ['gif'],
-  mxf: ['copy', 'dnxhd', 'prores_ks', 'none'],
-  mp3: ['none'],
-  flac: ['none'],
-  m4a: ['none'],
-  ogg: ['none'],
-  wav: ['none'],
-};
-
-/** Which audio codecs are allowed in each container */
-const CONTAINER_AUDIO_COMPAT: Record<string, string[]> = {
-  mp4: ['copy', 'aac', 'ac3', 'alac', 'none'],
-  mkv: ['copy', 'aac', 'libmp3lame', 'libopus', 'flac', 'ac3', 'pcm_s16le', 'alac', 'none'],
-  webm: ['copy', 'libopus', 'none'],
-  mov: ['copy', 'aac', 'ac3', 'alac', 'pcm_s16le', 'none'],
-  avi: ['copy', 'libmp3lame', 'ac3', 'pcm_s16le', 'none'],
-  ts: ['copy', 'aac', 'ac3', 'libmp3lame', 'none'],
-  gif: ['none'],
-  mxf: ['copy', 'pcm_s16le', 'none'],
-  mp3: ['libmp3lame'],
-  flac: ['flac'],
-  m4a: ['aac', 'alac'],
-  ogg: ['libopus'],
-  wav: ['pcm_s16le'],
-};
-
-/** Which containers a specific video codec can go into */
-const VIDEO_CODEC_CONTAINERS: Record<string, string[]> = {
-  libx264: ['mp4', 'mkv', 'avi', 'mov', 'ts'],
-  libx265: ['mp4', 'mkv', 'mov', 'ts'],
-  'libvpx-vp9': ['webm', 'mkv'],
-  'libaom-av1': ['mp4', 'mkv', 'webm'],
-  prores_ks: ['mov', 'mkv', 'mxf'],
-  dnxhd: ['mov', 'mxf', 'mkv'],
-  ffv1: ['mkv'],
-  gif: ['gif'],
-  libxvid: ['avi', 'mkv'],
-};
-
-/**
- * Returns a human-readable reason why an option is incompatible, or null if compatible.
- */
-const HW_VIDEO_CONTAINERS: Record<string, string[]> = {
-  h264_nvenc: ['mp4', 'mkv', 'mov', 'ts'],
-  hevc_nvenc: ['mp4', 'mkv', 'mov', 'ts'],
-  av1_nvenc: ['mp4', 'mkv', 'webm'],
-  h264_qsv: ['mp4', 'mkv', 'mov', 'ts'],
-  hevc_qsv: ['mp4', 'mkv', 'mov', 'ts'],
-  av1_qsv: ['mp4', 'mkv', 'webm'],
-  h264_amf: ['mp4', 'mkv', 'mov', 'ts'],
-  hevc_amf: ['mp4', 'mkv', 'mov', 'ts'],
-  av1_amf: ['mp4', 'mkv', 'webm'],
-};
-
-const AUDIO_ONLY_CONTAINERS: Record<string, string> = {
-  libmp3lame: 'mp3',
-  flac: 'flac',
-  libopus: 'ogg',
-  pcm_s16le: 'wav',
-  aac: 'm4a',
-  alac: 'm4a',
-  ac3: 'mp4',
-};
-
-const CONTAINER_PRIORITY = ['mp4', 'mkv', 'webm', 'mov', 'mxf', 'avi', 'ts'];
-
-function isPairCompatibleWithContainer(
-  container: string,
-  vCodec: string,
-  aCodec: string,
-  sourceVideoCodec?: string,
-  sourceAudioCodec?: string
-): boolean {
-  const vidCompat = CONTAINER_VIDEO_COMPAT[container];
-  const audCompat = CONTAINER_AUDIO_COMPAT[container];
-
-  if (vCodec === 'copy') {
-    if (container === 'gif' || ['mp3', 'flac', 'm4a', 'ogg', 'wav'].includes(container)) return false;
-    if (container === 'webm' && sourceVideoCodec && !['vp8', 'vp9', 'av1'].includes(sourceVideoCodec)) return false;
-  } else if (vCodec !== 'none') {
-    const allowedContainers = HW_VIDEO_CONTAINERS[vCodec] || VIDEO_CODEC_CONTAINERS[vCodec];
-    if (allowedContainers && !allowedContainers.includes(container)) return false;
-    if (vidCompat && !vidCompat.includes(vCodec) && !HW_VIDEO_CONTAINERS[vCodec]) return false;
-  }
-
-  if (aCodec === 'copy') {
-    if (container === 'gif') return false;
-    if (container === 'webm' && sourceAudioCodec && !['opus', 'vorbis'].includes(sourceAudioCodec)) return false;
-    if (['mp3', 'flac', 'ogg', 'wav'].includes(container)) return false;
-  } else if (aCodec !== 'none') {
-    if (audCompat && !audCompat.includes(aCodec)) return false;
-  }
-
-  return true;
-}
-
-/**
- * Pick the most suitable container for any independent (videoCodec, audioCodec) pair.
- * Preserves `currentContainer` if already valid so user choice sticks whenever possible.
- */
-function pickMostSuitableContainer(
-  vCodec: string,
-  aCodec: string,
-  currentContainer: string,
-  sourceVideoCodec?: string,
-  sourceAudioCodec?: string
-): string {
-  if (vCodec === 'gif') return 'gif';
-
-  if (vCodec === 'none') {
-    if (aCodec === 'copy') {
-      if (sourceAudioCodec === 'mp3') return 'mp3';
-      if (sourceAudioCodec === 'opus') return 'ogg';
-      if (sourceAudioCodec === 'flac') return 'flac';
-      return 'm4a';
-    }
-    return AUDIO_ONLY_CONTAINERS[aCodec] || 'm4a';
-  }
-
-  if (isPairCompatibleWithContainer(currentContainer, vCodec, aCodec, sourceVideoCodec, sourceAudioCodec)) {
-    return currentContainer;
-  }
-
-  // Prefer natural companion containers for specialized codecs first
-  const preferredOrder = [...CONTAINER_PRIORITY];
-  if (vCodec === 'libvpx-vp9' || vCodec === 'libaom-av1' || vCodec.startsWith('av1_')) {
-    preferredOrder.unshift('webm');
-  } else if (vCodec === 'prores_ks') {
-    preferredOrder.unshift('mov');
-  } else if (vCodec === 'dnxhd') {
-    preferredOrder.unshift('mxf', 'mov');
-  } else if (vCodec === 'libxvid') {
-    preferredOrder.unshift('avi');
-  }
-
-  for (const cand of preferredOrder) {
-    if (isPairCompatibleWithContainer(cand, vCodec, aCodec, sourceVideoCodec, sourceAudioCodec)) {
-      return cand;
-    }
-  }
-
-  return 'mkv';
-}
-
-const SUBTITLE_MODES = [
-  { value: 'copy', label: 'Softcode (Mux)' },
-  { value: 'burn', label: 'Burn In (Hardsub)' },
-  { value: 'discard', label: 'Discard' },
-] as const;
-
-const SUBTITLE_LANGUAGES = [
-  { value: 'und', label: 'Undetermined (und)' },
-  { value: 'eng', label: 'English (eng)' },
-  { value: 'ben', label: 'Bengali (ben)' },
-  { value: 'hin', label: 'Hindi (hin)' },
-  { value: 'jpn', label: 'Japanese (jpn)' },
-  { value: 'kor', label: 'Korean (kor)' },
-  { value: 'chi', label: 'Chinese (chi)' },
-  { value: 'spa', label: 'Spanish (spa)' },
-  { value: 'fre', label: 'French (fre)' },
-  { value: 'ger', label: 'German (ger)' },
-  { value: 'ara', label: 'Arabic (ara)' },
-  { value: 'por', label: 'Portuguese (por)' },
-  { value: 'rus', label: 'Russian (rus)' },
-  { value: 'ita', label: 'Italian (ita)' },
-];
-
-// ── Main Component ──
 
 
 // ── Helpers ──
@@ -696,17 +207,6 @@ function getBaseName(filePath: string): string {
 
 function stripExtension(name: string): string {
   return name.replace(/\.[^.]+$/, '');
-}
-
-function sanitizeOutputFilename(name: string, maxLen = 80): string {
-  // Replace illegal filesystem characters (< > : " / \ | ? * and control chars)
-  let clean = name.replace(/[<>:"/\\|?*\x00-\x1F]/g, '_').trim();
-  // Strip trailing periods and spaces which are invalid in Windows filenames
-  clean = clean.replace(/[. ]+$/, '');
-  if (clean.length > maxLen) {
-    clean = clean.slice(0, maxLen).trim().replace(/[. ]+$/, '');
-  }
-  return clean || 'converted_media';
 }
 
 
@@ -814,25 +314,21 @@ export default function MediaEncoder({ isOpen, onClose }: MediaEncoderProps) {
   const handleVideoCodecChange = useCallback((nextVideo: string) => {
     setSelectedPresetId(null);
     setVideoCodec(nextVideo);
-    setVideoProfile('');
+    const nextProfile = nextVideo === 'dnxhd' ? 'dnxhr_hq' : nextVideo === 'prores_ks' ? '3' : '';
+    setVideoProfile(nextProfile);
     setVideoQscale(nextVideo === 'libxvid' ? 4 : null);
 
-    if (nextVideo === 'dnxhd') {
-      setVideoProfile('dnxhr_hq');
-      setVideoPixFmt('yuv422p');
-    } else if (nextVideo === 'prores_ks') {
-      setVideoProfile('3');
-    } else if (nextVideo === 'gif') {
-      setVideoPixFmt('');
-    } else if (!videoPixFmt) {
-      setVideoPixFmt('yuv420p');
-    }
+    const allowedPix = getAllowedPixFmtsForCodec(nextVideo, nextProfile);
+    const nextPixFmt = allowedPix.length === 0
+      ? ''
+      : (allowedPix.includes(videoPixFmt) ? videoPixFmt : getDefaultPixFmtForCodec(nextVideo, nextProfile));
+    setVideoPixFmt(nextPixFmt);
 
     let nextAudio = audioCodec;
     if (nextVideo === 'gif') {
       nextAudio = 'none';
       setAudioCodec('none');
-    } else if (nextAudio === 'none' && videoCodec === 'none') {
+    } else if (nextAudio === 'none' && (videoCodec === 'none' || nextVideo === 'none')) {
       nextAudio = 'aac';
       setAudioCodec('aac');
     }
@@ -845,24 +341,29 @@ export default function MediaEncoder({ isOpen, onClose }: MediaEncoderProps) {
       sourceAudioCodec
     );
     setOutputContainer(bestContainer);
-  }, [audioCodec, videoCodec, outputContainer, videoPixFmt, sourceVideoCodec, sourceAudioCodec]);
+
+    if (subtitleMode === 'copy' && !canSoftcodeSubtitles(bestContainer, nextVideo)) {
+      setSubtitleMode('discard');
+    } else if (subtitleMode === 'burn' && nextVideo === 'none') {
+      setSubtitleMode('discard');
+    }
+  }, [audioCodec, videoCodec, outputContainer, videoPixFmt, sourceVideoCodec, sourceAudioCodec, subtitleMode]);
 
   const handleAudioCodecChange = useCallback((nextAudio: string) => {
     setSelectedPresetId(null);
     setAudioCodec(nextAudio);
 
     if (nextAudio !== 'copy' && nextAudio !== 'none') {
-      const allowedRates = CODEC_SAMPLE_RATES[nextAudio];
-      if (allowedRates && !allowedRates.includes(audioSampleRate)) {
-        const closest = allowedRates.reduce((prev, curr) =>
-          Math.abs(curr - audioSampleRate) < Math.abs(prev - audioSampleRate) ? curr : prev
-        );
-        setAudioSampleRate(closest);
-      }
+      setAudioSampleRate(prev => clampSampleRateForCodec(nextAudio, prev));
+      setAudioChannels(prev => clampChannelsForCodec(nextAudio, prev));
     }
 
     let nextVideo = videoCodec;
     if (nextVideo === 'gif' && nextAudio !== 'none') {
+      nextVideo = 'libx264';
+      setVideoCodec('libx264');
+      setVideoPixFmt('yuv420p');
+    } else if (nextVideo === 'none' && nextAudio === 'none') {
       nextVideo = 'libx264';
       setVideoCodec('libx264');
       setVideoPixFmt('yuv420p');
@@ -876,7 +377,11 @@ export default function MediaEncoder({ isOpen, onClose }: MediaEncoderProps) {
       sourceAudioCodec
     );
     setOutputContainer(bestContainer);
-  }, [videoCodec, audioSampleRate, outputContainer, sourceVideoCodec, sourceAudioCodec]);
+
+    if (subtitleMode === 'copy' && !canSoftcodeSubtitles(bestContainer, nextVideo)) {
+      setSubtitleMode('discard');
+    }
+  }, [videoCodec, outputContainer, sourceVideoCodec, sourceAudioCodec, subtitleMode]);
 
   const handleContainerChange = useCallback((nextContainer: string) => {
     setSelectedPresetId(null);
@@ -887,7 +392,7 @@ export default function MediaEncoder({ isOpen, onClose }: MediaEncoderProps) {
 
     let nextVideo = videoCodec;
     if (nextVideo === 'copy') {
-      if (nextContainer === 'gif' || ['mp3', 'flac', 'm4a', 'ogg', 'wav'].includes(nextContainer)) {
+      if (nextContainer === 'gif' || AUDIO_ONLY_CONTAINER_SET.has(nextContainer)) {
         nextVideo = nextContainer === 'gif' ? 'gif' : 'none';
       } else if (nextContainer === 'webm' && sourceVideoCodec && !['vp8', 'vp9', 'av1'].includes(sourceVideoCodec)) {
         nextVideo = 'libvpx-vp9';
@@ -900,16 +405,10 @@ export default function MediaEncoder({ isOpen, onClose }: MediaEncoderProps) {
     }
     if (nextVideo !== videoCodec) {
       setVideoCodec(nextVideo);
-      if (nextVideo === 'dnxhd') {
-        setVideoProfile('dnxhr_hq');
-        setVideoPixFmt('yuv422p');
-      } else if (nextVideo === 'prores_ks') {
-        setVideoProfile('3');
-      } else if (nextVideo === 'gif') {
-        setVideoPixFmt('');
-      } else if (nextVideo !== 'none' && nextVideo !== 'copy' && !videoPixFmt) {
-        setVideoPixFmt('yuv420p');
-      }
+      const nextProf = nextVideo === 'dnxhd' ? 'dnxhr_hq' : nextVideo === 'prores_ks' ? '3' : '';
+      setVideoProfile(nextProf);
+      setVideoQscale(nextVideo === 'libxvid' ? 4 : null);
+      setVideoPixFmt(getDefaultPixFmtForCodec(nextVideo, nextProf));
     }
 
     let nextAudio = audioCodec;
@@ -926,8 +425,18 @@ export default function MediaEncoder({ isOpen, onClose }: MediaEncoderProps) {
     }
     if (nextAudio !== audioCodec) {
       setAudioCodec(nextAudio);
+      if (nextAudio !== 'copy' && nextAudio !== 'none') {
+        setAudioSampleRate(prev => clampSampleRateForCodec(nextAudio, prev));
+        setAudioChannels(prev => clampChannelsForCodec(nextAudio, prev));
+      }
     }
-  }, [videoCodec, audioCodec, videoPixFmt, sourceVideoCodec, sourceAudioCodec]);
+
+    if (subtitleMode === 'copy' && !canSoftcodeSubtitles(nextContainer, nextVideo)) {
+      setSubtitleMode('discard');
+    } else if (subtitleMode === 'burn' && nextVideo === 'none') {
+      setSubtitleMode('discard');
+    }
+  }, [videoCodec, audioCodec, sourceVideoCodec, sourceAudioCodec, subtitleMode]);
 
 
   // ── Init: get default output folder & probe usable hardware encoders ──
@@ -1039,7 +548,7 @@ export default function MediaEncoder({ isOpen, onClose }: MediaEncoderProps) {
         setVideoQualityMode('crf');
         setVideoCrf(23);
       }
-      setVideoPixFmt(preset.video.pixFmt || '');
+      setVideoPixFmt(preset.video.pixFmt || getDefaultPixFmtForCodec(preset.video.codec, preset.video.profile));
       setVideoHeight(preset.video.height || null);
       setVideoWidth(preset.video.width || null);
       setVideoFps(preset.video.fps || null);
@@ -1057,8 +566,8 @@ export default function MediaEncoder({ isOpen, onClose }: MediaEncoderProps) {
     if (preset.audio) {
       setAudioCodec(preset.audio.codec);
       if (preset.audio.bitrate) setAudioBitrate(preset.audio.bitrate);
-      if (preset.audio.sampleRate) setAudioSampleRate(preset.audio.sampleRate);
-      if (preset.audio.channels) setAudioChannels(preset.audio.channels);
+      if (preset.audio.sampleRate) setAudioSampleRate(clampSampleRateForCodec(preset.audio.codec, preset.audio.sampleRate));
+      if (preset.audio.channels) setAudioChannels(clampChannelsForCodec(preset.audio.codec, preset.audio.channels));
     } else {
       setAudioCodec('none');
     }
@@ -1143,57 +652,36 @@ export default function MediaEncoder({ isOpen, onClose }: MediaEncoderProps) {
 
   // ── Build a ConversionJob from current state ──
   const buildJobFromState = useCallback((): ConversionJob | null => {
-    if (!sourceFile) return null;
-
-    const ext = outputContainer;
-    const safeName = sanitizeOutputFilename(outputFilename || 'output', 100);
-    const outName = `${safeName}.${ext}`;
-    const outPath = outputDir ? `${outputDir.replace(/[\\/]+$/, '')}\\${outName}` : outName;
-
     const duration = probeResult?.format?.duration ? parseFloat(probeResult.format.duration) : 0;
-
-    const hasTrim = (trimStart != null && trimStart > 0) || (trimEnd != null && trimEnd > 0);
-    const supportsQuality = ['libx264', 'libx265', 'libvpx-vp9', 'libaom-av1'].includes(videoCodec) || /_(?:nvenc|qsv|amf)$/.test(videoCodec);
-    const supportsPreset = ['libx264', 'libx265', 'h264_nvenc', 'hevc_nvenc', 'av1_nvenc'].includes(videoCodec);
-
-    return {
-      id: `job-${Date.now()}`,
-      inputPath: sourceFile,
-      outputPath: outPath,
-      container: ext,
+    return buildConversionJob({
+      sourceFile,
       duration,
-      video: videoCodec === 'none' ? null : {
-        codec: videoCodec,
-        ...(videoCodec !== 'copy' && {
-          ...(supportsPreset && videoPreset ? { preset: videoPreset } : {}),
-          ...(supportsQuality
-            ? (videoQualityMode === 'crf' ? { crf: videoCrf } : { bitrate: `${videoBitrate}M` })
-            : (videoCodec === 'libxvid' && videoQualityMode === 'bitrate' ? { bitrate: `${videoBitrate}M` } : {})),
-          ...(videoQscale != null && videoCodec === 'libxvid' ? { qscale: videoQscale } : {}),
-          ...(videoProfile && ['libx264', 'libx265', 'prores_ks', 'dnxhd'].includes(videoCodec) ? { profile: videoProfile } : {}),
-          ...(videoPixFmt && videoCodec !== 'gif' ? { pixFmt: videoPixFmt } : {}),
-          ...(videoHeight ? { height: videoHeight } : {}),
-          ...(videoWidth ? { width: videoWidth } : {}),
-          ...(videoFps ? { fps: videoFps } : {}),
-        }),
-      },
-      audio: audioCodec === 'none' ? null : {
-        codec: audioCodec,
-        ...(audioCodec !== 'copy' && {
-          ...( !['flac', 'pcm_s16le', 'alac'].includes(audioCodec) ? { bitrate: audioBitrate } : {} ),
-          sampleRate: audioSampleRate,
-          channels: audioChannels,
-        }),
-      },
-      subtitle: {
-        mode: subtitleMode,
-        track: subtitleTrack,
-        ...(externalSubPath?.trim() ? { externalPath: externalSubPath.trim().replace(/^"+|"+$/g, '') } : {}),
-        ...(subtitleMode === 'copy' && subtitleLanguage ? { language: subtitleLanguage } : {}),
-        ...(subtitleMode === 'copy' && subtitleTitle.trim() ? { title: subtitleTitle.trim() } : {}),
-      },
-      ...(hasTrim ? { trim: { start: trimStart || 0, end: trimEnd || 0 } } : {}),
-    };
+      outputDir,
+      outputFilename,
+      outputContainer,
+      videoCodec,
+      videoPreset,
+      videoCrf,
+      videoBitrate,
+      videoQualityMode,
+      videoPixFmt,
+      videoHeight,
+      videoWidth,
+      videoFps,
+      videoProfile,
+      videoQscale,
+      audioCodec,
+      audioBitrate,
+      audioSampleRate,
+      audioChannels,
+      subtitleMode,
+      subtitleTrack,
+      externalSubPath,
+      subtitleLanguage,
+      subtitleTitle,
+      trimStart,
+      trimEnd,
+    });
   }, [
     sourceFile, outputContainer, outputFilename, outputDir, probeResult,
     videoCodec, videoPreset, videoCrf, videoBitrate, videoQualityMode,
@@ -1204,8 +692,52 @@ export default function MediaEncoder({ isOpen, onClose }: MediaEncoderProps) {
   ]);
 
 
+  // ── Extracted stream info from probe & pre-flight validation ──
+  const videoStreams = useMemo(() =>
+    probeResult?.streams?.filter(s => s.codec_type === 'video') || [], [probeResult]);
+  const audioStreams = useMemo(() =>
+    probeResult?.streams?.filter(s => s.codec_type === 'audio') || [], [probeResult]);
+  const subtitleStreams = useMemo(() =>
+    probeResult?.streams?.filter(s => s.codec_type === 'subtitle') || [], [probeResult]);
+
+  const validationError = useMemo(() => {
+    if (!sourceFile) return null;
+    return validateEncoderState({
+      videoCodec,
+      audioCodec,
+      outputContainer,
+      subtitleMode,
+      externalSubPath,
+      hasEmbeddedSubtitles: subtitleStreams.length > 0,
+      trimStart,
+      trimEnd,
+    });
+  }, [
+    sourceFile,
+    videoCodec,
+    audioCodec,
+    outputContainer,
+    subtitleMode,
+    externalSubPath,
+    subtitleStreams.length,
+    trimStart,
+    trimEnd,
+  ]);
+
+  const displayContainer = useMemo(() => {
+    if (!probeResult || !sourceFile) return '';
+    const ext = sourceFile.split('.').pop()?.toLowerCase() || '';
+    const formats = probeResult.format.format_name?.split(',') || [];
+    if (ext && formats.includes(ext)) return ext.toUpperCase();
+    if (formats.includes('mp4')) return 'MP4';
+    if (formats.includes('matroska')) return 'MKV';
+    return formats[0]?.toUpperCase() || 'UNKNOWN';
+  }, [probeResult, sourceFile]);
+
+
   // ── Start conversion ──
   const startConversion = useCallback(() => {
+    if (validationError) return;
     const job = buildJobFromState();
     if (!job) return;
 
@@ -1224,7 +756,7 @@ export default function MediaEncoder({ isOpen, onClose }: MediaEncoderProps) {
 
     // Switch to queue tab to show progress
     setActiveTab('queue');
-  }, [buildJobFromState]);
+  }, [buildJobFromState, validationError]);
 
 
   // ── Cancel job ──
@@ -1257,12 +789,15 @@ export default function MediaEncoder({ isOpen, onClose }: MediaEncoderProps) {
       });
       if (result?.path) {
         setExternalSubPath(result.path);
-        if (subtitleMode === 'discard') setSubtitleMode('copy');
+        if (subtitleMode === 'discard') {
+          if (canSoftcodeSubtitles(outputContainer, videoCodec)) setSubtitleMode('copy');
+          else if (canBurnSubtitles(videoCodec)) setSubtitleMode('burn');
+        }
       }
     } catch (err) {
       console.error('[ENCODER] Subtitle browse failed:', err);
     }
-  }, [subtitleMode]);
+  }, [subtitleMode, outputContainer, videoCodec]);
 
   // ── Browse output folder ──
   const browseOutputFolder = useCallback(async () => {
@@ -1274,24 +809,6 @@ export default function MediaEncoder({ isOpen, onClose }: MediaEncoderProps) {
     } catch { /* ignore */ }
   }, []);
 
-
-  // ── Extracted stream info from probe ──
-  const videoStreams = useMemo(() =>
-    probeResult?.streams?.filter(s => s.codec_type === 'video') || [], [probeResult]);
-  const audioStreams = useMemo(() =>
-    probeResult?.streams?.filter(s => s.codec_type === 'audio') || [], [probeResult]);
-  const subtitleStreams = useMemo(() =>
-    probeResult?.streams?.filter(s => s.codec_type === 'subtitle') || [], [probeResult]);
-
-  const displayContainer = useMemo(() => {
-    if (!probeResult || !sourceFile) return '';
-    const ext = sourceFile.split('.').pop()?.toLowerCase() || '';
-    const formats = probeResult.format.format_name?.split(',') || [];
-    if (ext && formats.includes(ext)) return ext.toUpperCase();
-    if (formats.includes('mp4')) return 'MP4';
-    if (formats.includes('matroska')) return 'MKV';
-    return formats[0]?.toUpperCase() || 'UNKNOWN';
-  }, [probeResult, sourceFile]);
 
   // ── Tab buttons ──
   const activeJobCount = queue.filter(q => q.status === 'active' || q.status === 'queued').length;
@@ -1610,7 +1127,7 @@ export default function MediaEncoder({ isOpen, onClose }: MediaEncoderProps) {
                     {videoCodec !== 'copy' && videoCodec !== 'none' && (
                       <>
                         {/* Preset speed */}
-                        {(videoCodec === 'libx264' || videoCodec === 'libx265' || videoCodec.endsWith('_nvenc')) && (
+                        {supportsVideoPreset(videoCodec) && (
                           <div className="encoder-field">
                             <label className="encoder-label">Encoding Speed</label>
                             <CustomSelect
@@ -1625,8 +1142,8 @@ export default function MediaEncoder({ isOpen, onClose }: MediaEncoderProps) {
                           </div>
                         )}
 
-                        {/* Quality mode (for CRF/bitrate-capable codecs) */}
-                        {(['libx264', 'libx265', 'libvpx-vp9', 'libaom-av1'].includes(videoCodec) || /_(?:nvenc|qsv|amf)$/.test(videoCodec)) && (
+                        {/* Quality mode (for CRF/Qscale/bitrate-capable codecs) */}
+                        {supportsVideoQualityMode(videoCodec) && (
                           <>
                             <div className="encoder-field">
                               <label className="encoder-label">Quality Mode</label>
@@ -1634,7 +1151,9 @@ export default function MediaEncoder({ isOpen, onClose }: MediaEncoderProps) {
                                 <button
                                   onClick={() => setVideoQualityMode('crf')}
                                   className={`encoder-preset-chip ${videoQualityMode === 'crf' ? 'active' : ''}`}
-                                >CRF</button>
+                                >
+                                  {videoCodec === 'libxvid' ? 'Qscale' : isHardwareCodec(videoCodec) ? 'CQ' : 'CRF'}
+                                </button>
                                 <button
                                   onClick={() => setVideoQualityMode('bitrate')}
                                   className={`encoder-preset-chip ${videoQualityMode === 'bitrate' ? 'active' : ''}`}
@@ -1643,17 +1162,40 @@ export default function MediaEncoder({ isOpen, onClose }: MediaEncoderProps) {
                             </div>
 
                             {videoQualityMode === 'crf' ? (
-                              <div className="encoder-field">
-                                <label className="encoder-label">CRF Value: {videoCrf}</label>
-                                <input
-                                  type="range" min="0" max="51" value={videoCrf}
-                                  onChange={e => { setVideoCrf(parseInt(e.target.value, 10)); setSelectedPresetId(null); }}
-                                  className="speed-slider w-full"
-                                />
-                                <div className="flex justify-between text-[10px] text-white/25 mt-1">
-                                  <span>Lossless</span><span>Low Quality</span>
+                              videoCodec === 'libxvid' ? (
+                                <div className="encoder-field">
+                                  <label className="encoder-label">Xvid Qscale: {videoQscale ?? 4}</label>
+                                  <input
+                                    type="range" min={1} max={31} value={videoQscale ?? 4}
+                                    onChange={e => { setVideoQscale(parseInt(e.target.value, 10)); setSelectedPresetId(null); }}
+                                    className="speed-slider w-full"
+                                  />
+                                  <div className="flex justify-between text-[10px] text-white/25 mt-1">
+                                    <span>Best Quality (1)</span><span>Smallest File (31)</span>
+                                  </div>
                                 </div>
-                              </div>
+                              ) : (
+                                (() => {
+                                  const isHw = isHardwareCodec(videoCodec);
+                                  const minCrf = videoCodec.endsWith('_nvenc') || videoCodec.endsWith('_qsv') ? 1 : 0;
+                                  const displayCrf = isHw ? clampHwQuality(videoCodec, videoCrf) : videoCrf;
+                                  return (
+                                    <div className="encoder-field">
+                                      <label className="encoder-label">
+                                        {isHw ? 'Constant Quality (CQ)' : 'CRF Value'}: {displayCrf}
+                                      </label>
+                                      <input
+                                        type="range" min={minCrf} max={51} value={displayCrf}
+                                        onChange={e => { setVideoCrf(parseInt(e.target.value, 10)); setSelectedPresetId(null); }}
+                                        className="speed-slider w-full"
+                                      />
+                                      <div className="flex justify-between text-[10px] text-white/25 mt-1">
+                                        <span>{minCrf === 0 ? 'Lossless' : 'Highest Quality'}</span><span>Low Quality</span>
+                                      </div>
+                                    </div>
+                                  );
+                                })()
+                              )
                             ) : (
                               <div className="encoder-field">
                                 <label className="encoder-label">Bitrate: {videoBitrate >= 1 ? `${videoBitrate.toFixed(1)} Mbps` : `${(videoBitrate * 1000).toFixed(0)} kbps`}</label>
@@ -1675,7 +1217,43 @@ export default function MediaEncoder({ isOpen, onClose }: MediaEncoderProps) {
                           </>
                         )}
 
-                        {/* Codec profile (ProRes / DNxHR / H.264) */}
+                        {/* Codec profile (H.264 / HEVC / DNxHR / ProRes) */}
+                        {videoCodec === 'libx264' && (
+                          <div className="encoder-field">
+                            <label className="encoder-label">H.264 Profile</label>
+                            <CustomSelect
+                              value={videoProfile || ''}
+                              onChange={v => {
+                                const p = String(v);
+                                setVideoProfile(p);
+                                setSelectedPresetId(null);
+                                if (p === 'high10') setVideoPixFmt('yuv420p10le');
+                                else if (p === 'high422') setVideoPixFmt('yuv422p');
+                                else if (p === 'high444') setVideoPixFmt('yuv444p');
+                                else if (p === 'baseline' || p === 'main' || p === 'high') setVideoPixFmt('yuv420p');
+                              }}
+                              triggerClassName="encoder-select flex items-center justify-between !bg-none"
+                              options={H264_PROFILE_OPTIONS}
+                            />
+                          </div>
+                        )}
+                        {videoCodec === 'libx265' && (
+                          <div className="encoder-field">
+                            <label className="encoder-label">HEVC Profile</label>
+                            <CustomSelect
+                              value={videoProfile || ''}
+                              onChange={v => {
+                                const p = String(v);
+                                setVideoProfile(p);
+                                setSelectedPresetId(null);
+                                if (p === 'main10') setVideoPixFmt('yuv420p10le');
+                                else if (p === 'main' && videoPixFmt === 'yuv420p10le') setVideoPixFmt('yuv420p');
+                              }}
+                              triggerClassName="encoder-select flex items-center justify-between !bg-none"
+                              options={H265_PROFILE_OPTIONS}
+                            />
+                          </div>
+                        )}
                         {videoCodec === 'dnxhd' && (
                           <div className="encoder-field">
                             <label className="encoder-label">DNxHR Profile</label>
@@ -1685,6 +1263,7 @@ export default function MediaEncoder({ isOpen, onClose }: MediaEncoderProps) {
                                 const p = String(v);
                                 setVideoProfile(p);
                                 setVideoPixFmt(p === 'dnxhr_hqx' ? 'yuv422p10le' : 'yuv422p');
+                                setSelectedPresetId(null);
                               }}
                               triggerClassName="encoder-select flex items-center justify-between !bg-none"
                               options={[
@@ -1701,7 +1280,12 @@ export default function MediaEncoder({ isOpen, onClose }: MediaEncoderProps) {
                             <label className="encoder-label">ProRes Profile</label>
                             <CustomSelect
                               value={videoProfile || '3'}
-                              onChange={v => setVideoProfile(String(v))}
+                              onChange={v => {
+                                const p = String(v);
+                                setVideoProfile(p);
+                                setVideoPixFmt(p === '4' ? 'yuva444p10le' : 'yuv422p10le');
+                                setSelectedPresetId(null);
+                              }}
                               triggerClassName="encoder-select flex items-center justify-between !bg-none"
                               options={[
                                 { label: 'Proxy (0)', value: '0' },
@@ -1719,14 +1303,22 @@ export default function MediaEncoder({ isOpen, onClose }: MediaEncoderProps) {
                           <label className="encoder-label">Resolution</label>
                           <div className="flex items-center gap-2">
                             <input
-                              type="number" placeholder="Width" value={videoWidth || ''}
-                              onChange={e => setVideoWidth(e.target.value ? parseInt(e.target.value, 10) : null)}
+                              type="number" min={1} placeholder="Width" value={videoWidth || ''}
+                              onChange={e => {
+                                const n = parseInt(e.target.value, 10);
+                                setVideoWidth(!Number.isNaN(n) && n > 0 ? n : null);
+                                setSelectedPresetId(null);
+                              }}
                               className="encoder-input flex-1"
                             />
                             <span className="text-white/30 text-xs">×</span>
                             <input
-                              type="number" placeholder="Height" value={videoHeight || ''}
-                              onChange={e => setVideoHeight(e.target.value ? parseInt(e.target.value, 10) : null)}
+                              type="number" min={1} placeholder="Height" value={videoHeight || ''}
+                              onChange={e => {
+                                const n = parseInt(e.target.value, 10);
+                                setVideoHeight(!Number.isNaN(n) && n > 0 ? n : null);
+                                setSelectedPresetId(null);
+                              }}
                               className="encoder-input flex-1"
                             />
                           </div>
@@ -1737,30 +1329,41 @@ export default function MediaEncoder({ isOpen, onClose }: MediaEncoderProps) {
                         <div className="encoder-field">
                           <label className="encoder-label">Frame Rate</label>
                           <input
-                            type="number" placeholder="Source" value={videoFps || ''}
-                            onChange={e => setVideoFps(e.target.value ? parseFloat(e.target.value) : null)}
+                            type="number" min={1} step="any" placeholder="Source" value={videoFps || ''}
+                            onChange={e => {
+                              const n = parseFloat(e.target.value);
+                              setVideoFps(!Number.isNaN(n) && n > 0 ? n : null);
+                              setSelectedPresetId(null);
+                            }}
                             className="encoder-input"
                           />
                           <span className="text-[10px] text-white/20 mt-1">Leave empty to keep source FPS</span>
                         </div>
 
-                        {/* Pixel format (not applicable to GIF palette mode) */}
-                        {videoCodec !== 'gif' && (
-                          <div className="encoder-field">
-                            <label className="encoder-label">Pixel Format</label>
-                            <CustomSelect
-                              value={videoPixFmt || 'yuv420p'}
-                              onChange={v => setVideoPixFmt(v as string)}
-                              triggerClassName="encoder-select flex items-center justify-between !bg-none"
-                              options={[
-                                { label: 'yuv420p (Most Compatible)', value: 'yuv420p' },
-                                { label: 'yuv422p', value: 'yuv422p' },
-                                { label: 'yuv444p', value: 'yuv444p' },
-                                { label: 'yuv420p10le (10-bit)', value: 'yuv420p10le' }
-                              ]}
-                            />
-                          </div>
-                        )}
+                        {/* Pixel format (filtered dynamically per codec & profile) */}
+                        {(() => {
+                          const pixFmtOptions = getPixFmtOptionsForCodec(videoCodec, videoProfile);
+                          if (pixFmtOptions.length === 0) return null;
+                          const effectivePixFmt = pixFmtOptions.some(o => o.value === videoPixFmt)
+                            ? videoPixFmt
+                            : (getDefaultPixFmtForCodec(videoCodec, videoProfile) || pixFmtOptions[0].value);
+                          return (
+                            <div className="encoder-field">
+                              <label className="encoder-label">Pixel Format</label>
+                              <CustomSelect
+                                value={effectivePixFmt}
+                                onChange={v => {
+                                  const nextPix = String(v);
+                                  setVideoPixFmt(nextPix);
+                                  setVideoProfile(prev => reconcileVideoProfileWithPixFmt(videoCodec, prev, nextPix));
+                                  setSelectedPresetId(null);
+                                }}
+                                triggerClassName="encoder-select flex items-center justify-between !bg-none"
+                                options={pixFmtOptions}
+                              />
+                            </div>
+                          );
+                        })()}
                       </>
                     )}
                   </div>
@@ -1809,7 +1412,7 @@ export default function MediaEncoder({ isOpen, onClose }: MediaEncoderProps) {
                     {audioCodec !== 'copy' && audioCodec !== 'none' && (
                       <>
                         {/* Bitrate (lossy codecs only) */}
-                        {!['flac', 'pcm_s16le', 'alac'].includes(audioCodec) && (
+                        {!LOSSLESS_AUDIO_CODECS.has(audioCodec) && (
                           <div className="encoder-field">
                             <label className="encoder-label">Bitrate</label>
                             <CustomSelect
@@ -1847,7 +1450,15 @@ export default function MediaEncoder({ isOpen, onClose }: MediaEncoderProps) {
                             value={audioChannels}
                             onChange={v => setAudioChannels(v as number)}
                             triggerClassName="encoder-select flex items-center justify-between !bg-none"
-                            options={CHANNEL_OPTIONS.map(c => ({ label: c.label, value: c.value }))}
+                            options={CHANNEL_OPTIONS.map(c => {
+                              const maxCh = CODEC_MAX_CHANNELS[audioCodec] ?? 6;
+                              const disabled = c.value > maxCh;
+                              return {
+                                label: `${c.label}${disabled ? ' (unsupported)' : ''}`,
+                                value: c.value,
+                                disabled,
+                              };
+                            })}
                           />
                         </div>
                       </>
@@ -1881,36 +1492,64 @@ export default function MediaEncoder({ isOpen, onClose }: MediaEncoderProps) {
                     )}
 
                     {/* Mode */}
-                    <div className="encoder-field">
-                      <label className="encoder-label">Subtitle Handling</label>
-                      <div className="flex items-center gap-2">
-                        {SUBTITLE_MODES.map(mode => {
-                          const disabled = mode.value === 'burn' && videoCodec === 'copy';
-                          return (
-                            <button
-                              key={mode.value}
-                              disabled={disabled}
-                              title={disabled ? 'Burn-in requires re-encoding video' : undefined}
-                              onClick={() => setSubtitleMode(mode.value)}
-                              className={`encoder-preset-chip flex-1 ${subtitleMode === mode.value ? 'active' : ''} disabled:opacity-30 disabled:cursor-not-allowed`}
-                            >
-                              {mode.label}
-                            </button>
-                          );
-                        })}
-                      </div>
-                      {videoCodec === 'copy' && subtitleMode === 'burn' && (
-                        <div className="flex items-center justify-between gap-2 mt-1">
-                          <span className="text-[10px] text-amber-400/70">Burn-in requires re-encoding video</span>
-                          <button
-                            onClick={() => handleVideoCodecChange('libx264')}
-                            className="text-[10px] text-white/70 hover:text-white bg-white/10 hover:bg-white/15 px-2.5 py-1 rounded-full border-none cursor-pointer"
-                          >
-                            Switch to H.264
-                          </button>
+                    {(() => {
+                      const softSupported = canSoftcodeSubtitles(outputContainer, videoCodec);
+                      const burnSupported = canBurnSubtitles(videoCodec);
+                      return (
+                        <div className="encoder-field">
+                          <label className="encoder-label">Subtitle Handling</label>
+                          <div className="flex items-center gap-2">
+                            {SUBTITLE_MODES.map(mode => {
+                              const disabled =
+                                (mode.value === 'copy' && !softSupported) ||
+                                (mode.value === 'burn' && !burnSupported);
+                              const title = mode.value === 'burn' && !burnSupported
+                                ? (videoCodec === 'copy' ? 'Burn-in requires re-encoding video' : 'Burn-in requires a video stream')
+                                : mode.value === 'copy' && !softSupported
+                                  ? `.${outputContainer.toUpperCase()} / ${videoCodec === 'none' ? 'Audio-only' : videoCodec.toUpperCase()} does not support softcoded subtitles`
+                                  : undefined;
+                              return (
+                                <button
+                                  key={mode.value}
+                                  disabled={disabled}
+                                  title={title}
+                                  onClick={() => setSubtitleMode(mode.value)}
+                                  className={`encoder-preset-chip flex-1 ${subtitleMode === mode.value ? 'active' : ''} disabled:opacity-30 disabled:cursor-not-allowed`}
+                                >
+                                  {mode.label}
+                                </button>
+                              );
+                            })}
+                          </div>
+                          {subtitleMode === 'burn' && videoCodec === 'copy' && (
+                            <div className="flex items-center justify-between gap-2 mt-1">
+                              <span className="text-[10px] text-amber-400/70">Burn-in requires re-encoding video</span>
+                              <button
+                                onClick={() => handleVideoCodecChange('libx264')}
+                                className="text-[10px] text-white/70 hover:text-white bg-white/10 hover:bg-white/15 px-2.5 py-1 rounded-full border-none cursor-pointer"
+                              >
+                                Switch to H.264
+                              </button>
+                            </div>
+                          )}
+                          {((subtitleMode === 'burn' && videoCodec === 'none') || (subtitleMode === 'copy' && !softSupported)) && (
+                            <div className="flex items-center justify-between gap-2 mt-1">
+                              <span className="text-[10px] text-amber-400/70">
+                                {subtitleMode === 'copy'
+                                  ? `.${outputContainer.toUpperCase()} does not support softcoded subtitles`
+                                  : 'Burn-in requires an enabled video stream'}
+                              </span>
+                              <button
+                                onClick={() => setSubtitleMode('discard')}
+                                className="text-[10px] text-white/70 hover:text-white bg-white/10 hover:bg-white/15 px-2.5 py-1 rounded-full border-none cursor-pointer"
+                              >
+                                Switch to Discard
+                              </button>
+                            </div>
+                          )}
                         </div>
-                      )}
-                    </div>
+                      );
+                    })()}
 
                     {/* External subtitle file input (always visible) */}
                     <div className="encoder-field">
@@ -1922,7 +1561,10 @@ export default function MediaEncoder({ isOpen, onClose }: MediaEncoderProps) {
                           onChange={e => {
                             const val = e.target.value;
                             setExternalSubPath(val || null);
-                            if (val.trim() && subtitleMode === 'discard') setSubtitleMode('copy');
+                            if (val.trim() && subtitleMode === 'discard') {
+                              if (canSoftcodeSubtitles(outputContainer, videoCodec)) setSubtitleMode('copy');
+                              else if (canBurnSubtitles(videoCodec)) setSubtitleMode('burn');
+                            }
                           }}
                           placeholder="Select or paste .srt, .ass, .ssa, .vtt, .sub path"
                           className="encoder-input flex-1 min-w-0"
@@ -2116,10 +1758,17 @@ export default function MediaEncoder({ isOpen, onClose }: MediaEncoderProps) {
                     </div>
                   </div>
 
+                  {validationError && (
+                    <div className="flex items-center gap-2 px-3 py-2 rounded-lg bg-amber-500/10 border border-amber-400/25 text-amber-200/90 text-[11px]">
+                      <AlertCircle className="w-3.5 h-3.5 text-amber-400 flex-shrink-0" />
+                      <span>{validationError}</span>
+                    </div>
+                  )}
+
                   {/* Start button */}
                   <button
                     onClick={startConversion}
-                    disabled={!sourceFile || !outputDir}
+                    disabled={!sourceFile || !outputDir || Boolean(validationError)}
                     className="w-full py-2.5 rounded-lg text-sm font-medium transition-all border-none cursor-pointer disabled:opacity-30 disabled:cursor-not-allowed bg-white/10 hover:bg-white/15 text-white/80 hover:text-white"
                   >
                     Start Conversion

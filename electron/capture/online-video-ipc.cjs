@@ -4,6 +4,7 @@ const http = require('http');
 const https = require('https');
 const createGenericCaptureHelpers = require('../generic-capture-main.cjs');
 const { isStubOrErrorUrl } = require('../media-scoring-pipeline.cjs');
+const { extractCleanYtdlpErrorMessage: defaultExtractCleanYtdlpErrorMessage } = require('../media-providers.cjs');
 
 function createOnlineVideoIpc({
   app,
@@ -41,6 +42,7 @@ function createOnlineVideoIpc({
   extractFormatRanges,
   getMediaServerOrigin,
   classifyYtdlpError,
+  extractCleanYtdlpErrorMessage = defaultExtractCleanYtdlpErrorMessage,
   isYtdlpSupportedSiteUrl,
   extractWithRetries,
   buildDriveStreamPayload,
@@ -671,6 +673,7 @@ function createOnlineVideoIpc({
       let ytdlpLastError = null;
       let ytdlpAttempted = false;
       let ytdlpRateLimited = false;
+      let ytdlpRestricted = false;
       const isDriveUrl = (isDrivePlaybackLike(safeUrl) || isDriveLikeUrl(safeUrl)) && driveId;
       const isYoutubeUrl = safeHost.includes('youtube.com') || safeHost.includes('youtu.be') || safeHost.includes('youtube-nocookie.com') || isDriveUrl;
       if (isYoutubeUrl) {
@@ -850,11 +853,15 @@ function createOnlineVideoIpc({
           if (fetchId !== activeFetchId) return; // Aborted during YouTube fast-path
           console.warn('[YOUTUBE-DIRECT] yt-dlp extraction failed:', ytErr.message || ytErr);
           ytdlpLastError = ytErr;
-          ytdlpErrorText = String(ytErr?.message || '') + ' ' + String(ytErr?.stderr || '');
-          if (ytErr?.isRateLimit || classifyYtdlpError(ytdlpErrorText).isRateLimit) {
+          ytdlpErrorText = `${String(ytErr?.stderr || '')}\n${String(ytErr?.message || '')}`.trim();
+          const ytErrClass = classifyYtdlpError(ytdlpErrorText);
+          if (ytErr?.isRateLimit || ytErrClass.isRateLimit) {
             ytdlpRateLimited = true;
           }
-          // Fall through only when appropriate (avoid hammering YouTube if already rate-limited)
+          if (ytErr?.isRestricted || ytErrClass.isRestricted) {
+            ytdlpRestricted = true;
+          }
+          // Fall through only when appropriate (avoid hammering YouTube if already rate-limited or restricted)
         }
       }
 
@@ -888,21 +895,44 @@ function createOnlineVideoIpc({
           }
         } catch (fastErr) {
           if (fetchId !== activeFetchId) return; // Aborted during fast-path
-          console.log('[FAST-PATH] Fast-path extraction failed, falling back to generic flow:', fastErr.message || fastErr);
           ytdlpLastError = fastErr;
-          ytdlpErrorText = String(fastErr?.message || '') + ' ' + String(fastErr?.stderr || '');
-          if (fastErr?.isRateLimit || classifyYtdlpError(ytdlpErrorText).isRateLimit) {
+          ytdlpErrorText = `${String(fastErr?.stderr || '')}\n${String(fastErr?.message || '')}`.trim();
+          const fastErrClass = classifyYtdlpError(ytdlpErrorText);
+          if (fastErr?.isRateLimit || fastErrClass.isRateLimit) {
             ytdlpRateLimited = true;
+          }
+          if (fastErr?.isRestricted || fastErrClass.isRestricted) {
+            ytdlpRestricted = true;
+          }
+          if (ytdlpRestricted) {
+            console.log('[FAST-PATH] Verified restricted media detected; skipping Playwright fallback:', fastErr.message || fastErr);
+          } else {
+            console.log('[FAST-PATH] Fast-path extraction failed, falling back to generic flow:', fastErr.message || fastErr);
           }
         }
       }
 
       if (fetchId !== activeFetchId) return; // Abort check before Playwright
 
+      if (ytdlpRestricted) {
+        event.reply('stream-error', {
+          title: 'Restricted Content',
+          message: extractCleanYtdlpErrorMessage(
+            ytdlpErrorText,
+            'This content is restricted and cannot be played without authorization.'
+          ),
+          isRestricted: true,
+          sourcePageUrl: safeUrl,
+          ...(requestId !== null ? { requestId } : {}),
+        });
+        return;
+      }
+
       if (ytdlpRateLimited) {
         event.reply('stream-error', {
           message: 'YouTube is temporarily rate-limiting requests (HTTP 429). Please wait a minute and retry.',
           isRateLimit: true,
+          ...(requestId !== null ? { requestId } : {}),
         });
         return;
       }
@@ -1132,7 +1162,11 @@ function createOnlineVideoIpc({
       } catch (error) {
         if (fetchId !== activeFetchId) return;
         console.error('Online stream extraction failed:', error);
-        if (!smartProbeRejected) {
+        const combinedErrorText = `${String(error?.stderr || '')}\n${String(error?.message || '')}`.trim();
+        const errClass = classifyYtdlpError(combinedErrorText);
+        const isRestricted = Boolean(error?.isRestricted || errClass.isRestricted);
+
+        if (!smartProbeRejected && !isRestricted) {
           const fallbackDirectPayload = resolveDirectMediaUrl(safeUrl);
           if (fallbackDirectPayload?.url) {
             // Inject custom referer into proxyHeaders if user provided one
@@ -1147,26 +1181,22 @@ function createOnlineVideoIpc({
           }
         }
 
-        const lines = String(error?.stderr || '').split('\n').map(l => l.trim()).filter(Boolean);
-        let errorMessage = 'Unable to load this URL. The stream may be unavailable, rate-limited, or unsupported.';
-
-        // Look for a specific error line, ignoring warnings
-        const errorLine = lines.find(line => line.toLowerCase().startsWith('error:'));
-        if (errorLine) {
-          errorMessage = errorLine.replace(/^error:\s*/i, '');
-          // Clean up common yt-dlp extractor prefixes like "[youtube] xxxxx: "
-          errorMessage = errorMessage.replace(/^\[[^\]]+\]\s*[^:]+:\s*/, '');
-        }
-
+        const errorMessage = extractCleanYtdlpErrorMessage(
+          combinedErrorText,
+          'Unable to load this URL. The stream may be unavailable, rate-limited, or unsupported.'
+        );
         const isRateLimit =
           ytdlpRateLimited ||
           Boolean(error?.isRateLimit) ||
           (typeof ytdlpErrorText === 'string' && (ytdlpErrorText.includes('429') || ytdlpErrorText.includes('Too Many Requests'))) ||
-          classifyYtdlpError(String(error?.stderr || '')).isRateLimit;
+          errClass.isRateLimit;
 
         event.reply('stream-error', {
+          ...(isRestricted ? { title: 'Restricted Content', sourcePageUrl: safeUrl } : {}),
           message: errorMessage,
-          isRateLimit
+          isRateLimit,
+          isRestricted,
+          ...(requestId !== null ? { requestId } : {}),
         });
       }
     });

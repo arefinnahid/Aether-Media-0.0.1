@@ -73,3 +73,59 @@ test("sendScrapingOptionsToElectron emits set-scraping-options via IPC and ignor
     (globalThis as any).window = origWindow;
   }
 });
+
+test("publishScrapingOptionsUpdate writes storage, dispatches DOM sync event, and sends IPC", async () => {
+  const { publishScrapingOptionsUpdate, loadScrapingOptionsFromStorage } = await importTsxModule("renderer/hooks/useScrapingOptions.ts");
+  const origWindow = (globalThis as any).window;
+  const origStorage = (globalThis as any).localStorage;
+  const origCustomEvent = (globalThis as any).CustomEvent;
+
+  const store = new Map<string, string>();
+  const sent: Array<[string, any]> = [];
+  const dispatched: Array<{ type: string; detail: any }> = [];
+
+  class MockCustomEvent {
+    type: string;
+    detail: any;
+    constructor(type: string, init?: { detail?: any }) {
+      this.type = type;
+      this.detail = init?.detail;
+    }
+  }
+
+  try {
+    (globalThis as any).localStorage = {
+      getItem: (k: string) => store.get(k) ?? null,
+      setItem: (k: string, v: string) => { store.set(k, v); },
+    };
+    (globalThis as any).CustomEvent = MockCustomEvent;
+    (globalThis as any).window = {
+      dispatchEvent: (ev: any) => {
+        dispatched.push({ type: ev.type, detail: ev.detail });
+        return true;
+      },
+      electron: {
+        ipcRenderer: {
+          invoke: async () => undefined,
+          send: (channel: string, payload: any) => {
+            sent.push([channel, payload]);
+          },
+          on: () => () => {},
+          removeListener: () => {},
+        },
+      },
+    };
+
+    const opts = { headless: false, stealth: false, adblock: true, timeout: 90 };
+    publishScrapingOptionsUpdate(opts);
+
+    assert.deepEqual(loadScrapingOptionsFromStorage(), opts);
+    assert.deepEqual(sent, [["set-scraping-options", opts]]);
+    assert.deepEqual(dispatched, [{ type: "scraping-options-changed", detail: opts }]);
+  } finally {
+    (globalThis as any).window = origWindow;
+    (globalThis as any).localStorage = origStorage;
+    (globalThis as any).CustomEvent = origCustomEvent;
+  }
+});
+

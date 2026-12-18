@@ -289,6 +289,7 @@ const VAST_VMAP_PATTERNS = [
 
 const RE_MANIFEST = /\.(?:m3u8|mpd)(?:\/)?(?:\?|#|$)/i;
 const RE_SEGMENT_OR_CENC = /(?:_cenc_|_init\.|init\.mp4|seg(?:ment)?[-_]?\d|chunk[-_]?\d|frag(?:ment)?[-_]?\d|\.(?:m4s|ts)(?:\/)?(?:\?|#|$))/i;
+const RE_BYTE_RANGE_CHUNK = /[?&](?:bytestart|byteend|range)=\d+/i;
 const RE_RESOLUTION = /(?:^|\D)(?:2160|1440|1080|720|480|360|240)p?(?:\D|$)/i;
 const RE_MEDIA_BINARY = /\.(?:mp4|webm|mkv|mov|avi|m4v|flv|ts|m4s)(?:\/)?(?:\?|#|$)/i;
 
@@ -750,15 +751,15 @@ class AdBlockManager {
     if (!url) return false;
     const lower = String(url).toLowerCase();
 
-    // Never flag genuine streaming segments/CENC init fragments as ads via heuristics
-    if (RE_SEGMENT_OR_CENC.test(url)) return false;
-
+    // Explicit ad / VAST / nuclear host patterns always take priority
     const mediaHost = this._extractHost(url);
     if (this._isNuclearOrFakeHost(mediaHost)) return true;
 
-    // Explicit ad / VAST / pre-roll patterns override manifests and resolution tags!
     if (AD_MEDIA_PATTERNS.some((p) => p.test(url))) return true;
     if (VAST_VMAP_PATTERNS.some((p) => p.test(url))) return true;
+
+    // Never flag genuine streaming segments, CENC init fragments, or DASH byte-range chunks as ads via size heuristics
+    if (RE_SEGMENT_OR_CENC.test(url) || RE_BYTE_RANGE_CHUNK.test(url)) return false;
 
     // Consult Ghostery engine across media/xhr/other using real initiator URL
     const effectiveSource = sourceUrl || pageUrl || '';

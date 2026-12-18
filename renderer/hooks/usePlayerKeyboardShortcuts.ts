@@ -1,6 +1,8 @@
 import React, { useEffect } from "react";
 import type shaka from "shaka-player";
 import { isEditableElement } from "../utils/player-core-utils";
+import { isHlsMuxStreamUrl } from "../playback-helpers";
+import { clampSeekStepSeconds } from "../preferences/settings-utils";
 
 export interface UsePlayerKeyboardShortcutsParams {
   videoRef: React.RefObject<HTMLVideoElement | null>;
@@ -10,6 +12,8 @@ export interface UsePlayerKeyboardShortcutsParams {
   isRemoteRemuxRef: React.MutableRefObject<boolean>;
   remoteRemuxSeekOffsetRef: React.MutableRefObject<number>;
   remoteRemuxDurationRef: React.MutableRefObject<number>;
+  hlsMuxSeekOffsetRef?: React.MutableRefObject<number>;
+  hlsMuxDurationRef?: React.MutableRefObject<number>;
   isAudioBufferingSeekRef: React.MutableRefObject<boolean>;
   bufferStallPlaybackRateRef: React.MutableRefObject<number | null>;
   playNextEntryRef: React.MutableRefObject<() => void>;
@@ -51,6 +55,7 @@ export interface UsePlayerKeyboardShortcutsParams {
   handlePlayPause: () => void;
   togglePip: () => void | Promise<void>;
   performRemoteRemuxSeek: (targetSeconds: number) => void;
+  performHlsMuxSeek?: (targetSeconds: number) => void;
   triggerRipple: (side: "left" | "right") => void;
   showStatus: (icon: string, text?: string) => void;
   goToNextChapter: () => void;
@@ -69,6 +74,8 @@ export function createPlayerKeyDownHandler(params: UsePlayerKeyboardShortcutsPar
     isRemoteRemuxRef,
     remoteRemuxSeekOffsetRef,
     remoteRemuxDurationRef,
+    hlsMuxSeekOffsetRef,
+    hlsMuxDurationRef,
     isAudioBufferingSeekRef,
     bufferStallPlaybackRateRef,
     playNextEntryRef,
@@ -107,6 +114,7 @@ export function createPlayerKeyDownHandler(params: UsePlayerKeyboardShortcutsPar
     handlePlayPause,
     togglePip,
     performRemoteRemuxSeek,
+    performHlsMuxSeek,
     triggerRipple,
     showStatus,
     goToNextChapter,
@@ -179,10 +187,23 @@ export function createPlayerKeyDownHandler(params: UsePlayerKeyboardShortcutsPar
     }
 
     // ── Subtitle delay ──
+    const persistSubtitleDelayMs = (nextSeconds: number) => {
+      const ms = Math.round(nextSeconds * 1000);
+      try {
+        if (typeof localStorage !== "undefined" && typeof localStorage.setItem === "function") {
+          localStorage.setItem("pref_subtitleSyncOffset", String(ms));
+        }
+        if (typeof window !== "undefined" && typeof window.dispatchEvent === "function" && typeof CustomEvent === "function") {
+          window.dispatchEvent(new CustomEvent("pref_changed", { detail: { key: "subtitleSyncOffset", value: ms } }));
+        }
+      } catch { }
+    };
+
     if (k === "g") {
       setSubtitleDelay(prev => {
-        const next = prev - 0.25;
+        const next = Math.round((prev - 0.25) * 1000) / 1000;
         showStatus("sub-delay-left", `Sub Delay: ${next > 0 ? '+' : ''}${next.toFixed(2)}s`);
+        persistSubtitleDelayMs(next);
         return next;
       });
       return;
@@ -190,8 +211,9 @@ export function createPlayerKeyDownHandler(params: UsePlayerKeyboardShortcutsPar
 
     if (k === "h") {
       setSubtitleDelay(prev => {
-        const next = prev + 0.25;
+        const next = Math.round((prev + 0.25) * 1000) / 1000;
         showStatus("sub-delay-right", `Sub Delay: ${next > 0 ? '+' : ''}${next.toFixed(2)}s`);
+        persistSubtitleDelayMs(next);
         return next;
       });
       return;
@@ -293,10 +315,16 @@ export function createPlayerKeyDownHandler(params: UsePlayerKeyboardShortcutsPar
       showStatus("rewind", "-30s");
 
     } else if (k === "arrowright" || k === "l") {
-      const step = Number(localStorage.getItem("pref_seekStep")) || 5;
+      const step = clampSeekStepSeconds(localStorage.getItem("pref_seekStep"));
+      const isHlsMux = !isRemoteRemuxRef.current && isHlsMuxStreamUrl(videoSrc);
       if (isRemoteRemuxRef.current) {
         const newTime = Math.min((video.currentTime + remoteRemuxSeekOffsetRef.current) + step, remoteRemuxDurationRef.current);
         performRemoteRemuxSeek(newTime);
+      } else if (isHlsMux && performHlsMuxSeek) {
+        const muxDur = hlsMuxDurationRef?.current || duration || 0;
+        const base = (video.currentTime || 0) + (hlsMuxSeekOffsetRef?.current || 0);
+        const newTime = muxDur > 0 ? Math.min(base + step, Math.max(0, muxDur - 0.5)) : base + step;
+        performHlsMuxSeek(newTime);
       } else {
         video.currentTime += step;
         if (audioRef.current && audioSrcRef.current) {
@@ -313,10 +341,14 @@ export function createPlayerKeyDownHandler(params: UsePlayerKeyboardShortcutsPar
       }
       triggerRipple("right");
     } else if (k === "arrowleft" || k === "j") {
-      const step = Number(localStorage.getItem("pref_seekStep")) || 5;
+      const step = clampSeekStepSeconds(localStorage.getItem("pref_seekStep"));
+      const isHlsMux = !isRemoteRemuxRef.current && isHlsMuxStreamUrl(videoSrc);
       if (isRemoteRemuxRef.current) {
         const newTime = Math.max((video.currentTime + remoteRemuxSeekOffsetRef.current) - step, 0);
         performRemoteRemuxSeek(newTime);
+      } else if (isHlsMux && performHlsMuxSeek) {
+        const base = (video.currentTime || 0) + (hlsMuxSeekOffsetRef?.current || 0);
+        performHlsMuxSeek(Math.max(base - step, 0));
       } else {
         video.currentTime -= step;
         if (audioRef.current && audioSrcRef.current) {
@@ -351,10 +383,15 @@ export function createPlayerKeyDownHandler(params: UsePlayerKeyboardShortcutsPar
 
       // ── Number keys: jump to percentage ──
     } else if (!isNaN(Number(k)) && e.code.startsWith("Digit")) {
-      const targetDur = isRemoteRemuxRef.current ? remoteRemuxDurationRef.current : (duration || 0);
+      const isHlsMux = !isRemoteRemuxRef.current && isHlsMuxStreamUrl(videoSrc);
+      const targetDur = isRemoteRemuxRef.current
+        ? remoteRemuxDurationRef.current
+        : (isHlsMux && (hlsMuxDurationRef?.current || 0) > 0 ? (hlsMuxDurationRef?.current || 0) : (duration || 0));
       const targetTime = (parseInt(k) / 10) * targetDur;
       if (isRemoteRemuxRef.current) {
         performRemoteRemuxSeek(targetTime);
+      } else if (isHlsMux && performHlsMuxSeek && targetDur > 0) {
+        performHlsMuxSeek(targetTime);
       } else {
         video.currentTime = targetTime;
       }
@@ -372,7 +409,7 @@ export function createPlayerKeyDownHandler(params: UsePlayerKeyboardShortcutsPar
 
       // ── Speed up/down (Shift + > / <) ──
     } else if (e.shiftKey && (e.key === ">" || e.key === ".")) {
-      const newSpeed = Math.min(2, playbackSpeed + 0.25);
+      const newSpeed = Math.min(5, playbackSpeed + 0.25);
       changeSpeed(newSpeed);
       showStatus("gauge", newSpeed + "x");
     } else if (e.shiftKey && (e.key === "<" || e.key === ",")) {
@@ -424,5 +461,6 @@ export function usePlayerKeyboardShortcuts(params: UsePlayerKeyboardShortcutsPar
     params.goToNextPart,
     params.goToPrevPart,
     params.openLocalFileDialog,
+    params.performHlsMuxSeek,
   ]);
 }

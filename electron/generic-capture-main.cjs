@@ -4861,7 +4861,8 @@ module.exports = function createGenericCaptureHelpers(deps) {
             // Exempt CENC-encrypted segments and DASH/HLS fragments from ad-media heuristic.
             // These use .mp4 extension but are legitimate stream segments, not ads.
             const isCencOrSegment = /(?:_cenc_|_init\.|seg(?:ment)?[-_]?\d|chunk[-_]?\d|frag(?:ment)?[-_]?\d)/i.test(url)
-              || /\.(?:m4s|ts)(?:\/)?(?:\?|#|$)/i.test(url);
+              || /\.(?:m4s|ts)(?:\/)?(?:\?|#|$)/i.test(url)
+              || /[?&](?:bytestart|byteend|range)=\d+/i.test(url);
             let respFrameUrl = '';
             try { respFrameUrl = response.frame()?.url() || ''; } catch { }
             if (!isCencOrSegment && adBlockManager?.isPotentialAdMedia({

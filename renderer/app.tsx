@@ -1,5 +1,5 @@
 import React, { useState, useRef, useEffect, useCallback, useMemo } from "react";
-import { motion, AnimatePresence } from "motion/react";
+import { motion, AnimatePresence, MotionConfig } from "motion/react";
 import type shaka from 'shaka-player';
 import {
   Volume2,
@@ -53,8 +53,35 @@ import {
   shouldHoldFreezeForAudioSwitch,
   evaluateAudioSwitchReadiness,
   finishAudioSwitch,
+  resolveLocalQualitySwitch,
+  isHlsMuxStreamUrl,
+  withHlsMuxStartTime,
+  getHlsMuxStartOffset,
+  getHlsMuxIdentityKey,
+  shouldTriggerNearEndWatchdog,
+  shouldMarkStreamAsLive,
+  type ActiveQualityMeta,
   type AudioSwitchState,
 } from "./playback-helpers";
+import {
+  buildShakaQualityLevels,
+  pickHighestShakaVariant,
+  pickShakaVariantForAudio,
+  pickShakaVariantForQuality,
+  shakaVariantHasAudio,
+} from "./playback/shaka-helpers";
+import {
+  parseTooltipDelayMs,
+  parseBufferTargetSeconds,
+  clampBandwidthCapMbps,
+  normalizeVrProjection,
+  normalizeVrEye,
+  clampVrFov,
+  clampVrSensitivity,
+  encodeResumeStorageKey,
+  getResumeLookupKeys,
+  buildSubtitleStyleVars,
+} from "./preferences/settings-utils";
 import {
   getRuntimeMediaProxyOrigin,
   setRuntimeMediaProxyOrigin,
@@ -242,15 +269,20 @@ export default function App() {
   // ── VR / 360° State ──────────────────────────────────────────────
   const [vrModeActive, setVrModeActive] = useState(false);
   const [vrProjection, setVrProjection] = useState<VRProjection>(() =>
-    (localStorage.getItem('pref_vrProjection') as VRProjection) || 'equirectangular'
+    normalizeVrProjection(localStorage.getItem('pref_vrProjection'))
   );
   const [vrEye, setVrEye] = useState<'mono' | 'left' | 'right'>(() =>
-    (localStorage.getItem('pref_vrEye') as 'mono' | 'left' | 'right') || 'mono'
+    normalizeVrEye(localStorage.getItem('pref_vrEye'))
   );
-  const [vrFov, setVrFov] = useState(() => Number(localStorage.getItem('pref_vrFov')) || 90);
-  const [vrSensitivity, setVrSensitivity] = useState(() => Number(localStorage.getItem('pref_vrSensitivity')) || 1.0);
+  const [vrFov, setVrFov] = useState(() => clampVrFov(localStorage.getItem('pref_vrFov')));
+  const [vrSensitivity, setVrSensitivity] = useState(() => clampVrSensitivity(localStorage.getItem('pref_vrSensitivity')));
   const [vrInvertY, setVrInvertY] = useState(() => localStorage.getItem('pref_vrInvertY') === 'true');
   const [vrResetSignal, setVrResetSignal] = useState(0);
+  const [reducedMotion, setReducedMotion] = useState(() => localStorage.getItem('pref_reducedMotion') === 'true');
+
+  useEffect(() => {
+    document.documentElement.classList.toggle('reduced-motion', reducedMotion);
+  }, [reducedMotion]);
 
   // Persist VR preferences
   useEffect(() => { localStorage.setItem('pref_vrProjection', vrProjection); }, [vrProjection]);
@@ -265,10 +297,10 @@ export default function App() {
     const handler = (e: Event) => {
       const { key, value } = (e as CustomEvent).detail || {};
       switch (key) {
-        case 'vrProjection': setVrProjection(value as VRProjection); break;
-        case 'vrEye': setVrEye(value as 'mono' | 'left' | 'right'); break;
-        case 'vrFov': setVrFov(Number(value)); break;
-        case 'vrSensitivity': setVrSensitivity(Number(value)); break;
+        case 'vrProjection': setVrProjection(normalizeVrProjection(value)); break;
+        case 'vrEye': setVrEye(normalizeVrEye(value)); break;
+        case 'vrFov': setVrFov(clampVrFov(value)); break;
+        case 'vrSensitivity': setVrSensitivity(clampVrSensitivity(value)); break;
         case 'vrInvertY': setVrInvertY(Boolean(value)); break;
         case 'vrResetView': setVrResetSignal(s => s + 1); break;
       }
@@ -308,6 +340,8 @@ export default function App() {
   const audioSwitchStateRef = useRef<AudioSwitchState>(createAudioSwitchState(0));
   const audioSwitchWatchdogRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const hasNativeMultiLevelQualityRef = useRef(false);
+  const activeQualityMetaRef = useRef<ActiveQualityMeta | null>(null);
+  const qualityRefreshAttemptedRef = useRef<Set<string>>(new Set());
 
   const [audioTrack, setAudioTrack] = useState("Default");
   const [selectedAudioTrackId, setSelectedAudioTrackId] = useState("default");
@@ -336,6 +370,9 @@ export default function App() {
   const remoteRemuxAindexRef = useRef(0);
   const remoteRemuxDurationRef = useRef(0);
   const remoteRemuxStreamsRef = useRef<any[]>([]);
+  // ── Separate-audio HLS mux pipe state (chunked /proxy-hls-mux streams lack byte-range seeking) ──
+  const hlsMuxSeekOffsetRef = useRef(0);
+  const hlsMuxDurationRef = useRef(0);
   const defaultExtractedSubtitleUrlRef = useRef<string | null>(null);
 
   // ── Subtitle & ASS rendering (managed by useSubtitles) ──
@@ -381,6 +418,7 @@ export default function App() {
     currentLocalFilePathRef,
     isRemoteRemuxRef,
     remoteRemuxSeekOffsetRef,
+    hlsMuxSeekOffsetRef,
     defaultExtractedSubtitleUrlRef,
     mediaProxyOrigin,
     setMediaProxyOrigin,
@@ -502,6 +540,14 @@ export default function App() {
     setAvailableAudioTracks,
     setAudioTrack,
     setSelectedAudioTrackId,
+    onDurationDetected: (sec: number) => {
+      if (hlsMuxDurationRef.current <= 0 && Number.isFinite(sec) && sec > 0) {
+        hlsMuxDurationRef.current = sec;
+        if (!isRemoteRemuxRef.current && isHlsMuxStreamUrl(videoRef.current?.currentSrc || videoSrc)) {
+          setDuration(sec);
+        }
+      }
+    },
   });
 
   // ── Buffer Speed Measurement Removed ──
@@ -613,6 +659,7 @@ export default function App() {
   const [deadStreamNotify, setDeadStreamNotify] = useState<{ streamName: string; entryId: string; hasNext: boolean } | null>(null);
   const [scrapeFailedNotify, setScrapeFailedNotify] = useState<{ url: string; reason: string } | null>(null);
   const [ytdlpRateLimitNotify, setYtdlpRateLimitNotify] = useState<boolean>(false);
+  const [restrictedMediaNotify, setRestrictedMediaNotify] = useState<{ title?: string; message: string; url?: string } | null>(null);
 
   // ── Playlist state & actions (managed by usePlaylists) ──
   const loadLocalFileSourceBridgeRef = useRef<(input: { fileName: string; filePath?: string; file?: File | null }) => Promise<void>>(async () => { });
@@ -708,8 +755,7 @@ export default function App() {
 
   // ── Sync initial preferences (tooltip delay, audio output device) ──
   useEffect(() => {
-    const rawDelay = localStorage.getItem('pref_tooltipDelay');
-    const delay = rawDelay !== null ? (Number(rawDelay) || 400) : 400;
+    const delay = parseTooltipDelayMs(localStorage.getItem('pref_tooltipDelay'));
     document.documentElement.style.setProperty('--tooltip-delay', `${delay}ms`);
 
     // Check & apply audio output device with fallback to system default if not present
@@ -1026,7 +1072,6 @@ export default function App() {
     triggerDeadStreamCheck,
     retryNextStream,
     stableHandleVideoError,
-    destroyActivePlayer,
   } = usePlaybackEngine({
     videoRef,
     shakaRef,
@@ -1068,6 +1113,8 @@ export default function App() {
     hasNativeMultiLevelQualityRef,
     preserveAudioTracksRef,
     isRemoteRemuxRef,
+    activeQualityMetaRef,
+    qualityRefreshAttemptedRef,
     setIsOnlineLoading,
     setOnlineLoadingText,
     setIsPlaying,
@@ -1101,6 +1148,20 @@ export default function App() {
           url: loadedUrlInputRef.current || "",
           reason: userMessage,
         });
+      }
+    },
+    onBeforeHlsMuxLoad: (_muxUrl: string, startSec: number, knownDurationSec?: number) => {
+      if (hlsMuxDurationRef.current <= 0 && knownDurationSec && Number.isFinite(knownDurationSec) && knownDurationSec > 0) {
+        hlsMuxDurationRef.current = knownDurationSec;
+      }
+      const safeStart = Number.isFinite(startSec) && startSec > 0 ? startSec : 0;
+      hlsMuxSeekOffsetRef.current = safeStart;
+      setCurrentTime(safeStart);
+      if (hlsMuxDurationRef.current > 0) {
+        setDuration(hlsMuxDurationRef.current);
+      }
+      if (assInstanceRef.current) {
+        assInstanceRef.current.timeOffset = -safeStart + subtitleDelayRef.current;
       }
     },
   });
@@ -1351,6 +1412,8 @@ export default function App() {
     remoteRemuxAindexRef.current = 0;
     remoteRemuxDurationRef.current = 0;
     remoteRemuxStreamsRef.current = [];
+    hlsMuxSeekOffsetRef.current = 0;
+    hlsMuxDurationRef.current = 0;
   }, [resetSubtitlesState]);
 
   const clearOldDemuxTempOutputs = useCallback(async (keepActive = false) => {
@@ -1534,6 +1597,7 @@ export default function App() {
     clearDeadStreamTimer();
     setDeadStreamNotify(null);
     setScrapeFailedNotify(null);
+    setRestrictedMediaNotify(null);
     streamDrmKeysRef.current = null;
     streamDrmConfigRef.current = null;
     pendingDrmKeysForNextStreamRef.current = null;
@@ -1935,6 +1999,7 @@ export default function App() {
     clearDeadStreamTimer();
     setDeadStreamNotify(null);
     setScrapeFailedNotify(null);
+    setRestrictedMediaNotify(null);
     setDrmDiagnostics(null);
     isDrmRecoveringRef.current = false;
     if (!isFromPlaylist) {
@@ -2590,38 +2655,45 @@ export default function App() {
       return;
     }
 
-    // ── DASH/HLS audio track switching via Shaka ──
+    // ── DASH/HLS audio track switching via Shaka (5.x compatible; selectAudioLanguage was removed) ──
     if (matchedTrack && (matchedTrack as any).isDashAudioTrack && shakaRef.current) {
       if (String(matchedTrack.id) === selectedAudioTrackId) return;
       setAudioTrack(matchedTrack.title || label);
       setSelectedAudioTrackId(String(matchedTrack.id));
       try {
+        const player = shakaRef.current as any;
         const lang = (matchedTrack as any).language || 'und';
         const role = ((matchedTrack as any).audioRoles || [])[0] || '';
         const channelsCount = (matchedTrack as any).channelsCount || 0;
-        // Use role-aware selection for proper switching when multiple tracks
-        // share the same language (e.g. stereo vs 5.1, or commentary tracks)
-        if (role) {
-          (shakaRef.current as any).selectAudioLanguage(lang, role);
-        } else {
-          (shakaRef.current as any).selectAudioLanguage(lang);
+        const allVariants = typeof player.getVariantTracks === 'function' ? (player.getVariantTracks() || []) : [];
+        const targetVariant = pickShakaVariantForAudio(allVariants, {
+          audioId: (matchedTrack as any).audioId,
+          language: lang,
+          role,
+          channelsCount,
+          label: matchedTrack.title || matchedTrack.label,
+        });
+        if (targetVariant && typeof player.selectVariantTrack === 'function') {
+          player.selectVariantTrack(targetVariant, /* clearBuffer */ true);
+        } else if (typeof player.selectAudioTrack === 'function' && typeof player.getAudioTracks === 'function') {
+          const audioTracks = player.getAudioTracks() || [];
+          const wantAudioId = (matchedTrack as any).audioId;
+          const lowerLang = String(lang).toLowerCase();
+          const matchedShakaAudio =
+            audioTracks.find((at: any) => wantAudioId != null && String(at?.id) === String(wantAudioId)) ||
+            audioTracks.find((at: any) => String(at?.language || 'und').toLowerCase() === lowerLang && (!role || (at?.roles || []).includes(role))) ||
+            audioTracks.find((at: any) => String(at?.language || 'und').toLowerCase() === lowerLang);
+          if (matchedShakaAudio) {
+            player.selectAudioTrack(matchedShakaAudio);
+          }
+        } else if (typeof player.selectAudioLanguage === 'function') {
+          if (role) {
+            player.selectAudioLanguage(lang, role);
+          } else {
+            player.selectAudioLanguage(lang);
+          }
         }
-        // If there are tracks with matching language but different channel counts,
-        // further narrow by selecting a specific variant with the right channelsCount
-        if (channelsCount > 0) {
-          try {
-            const allVariants = (shakaRef.current as any).getVariantTracks();
-            const targetVariant = allVariants.find((vt: any) =>
-              (vt.language || 'und') === lang &&
-              (vt.channelsCount || 0) === channelsCount &&
-              vt.active !== true
-            );
-            if (targetVariant) {
-              (shakaRef.current as any).selectVariantTrack(targetVariant, /* clearBuffer */ true);
-            }
-          } catch { /* fallback to language-only selection above */ }
-        }
-        console.log('[SHAKA-AUDIO] Switched to audio language:', lang, 'role:', role, 'channels:', channelsCount, 'track:', matchedTrack.title);
+        console.log('[SHAKA-AUDIO] Switched to audio language:', lang, 'role:', role, 'channels:', channelsCount, 'variantId:', targetVariant?.id ?? null, 'track:', matchedTrack.title);
       } catch (e) {
         console.warn('[SHAKA-AUDIO] Failed to switch audio track:', e);
       }
@@ -2854,35 +2926,51 @@ export default function App() {
       const video = videoRef.current;
       if (!video) return;
 
-      const currentPos = video.currentTime;
+      const currentMuxOffset = getHlsMuxStartOffset(videoSrc);
+      const currentPos = video.ended
+        ? 0
+        : currentMuxOffset + (Number.isFinite(video.currentTime) ? video.currentTime : 0);
 
       const selectedOption = qualityOptions.find(opt => opt.value === value);
       if (!selectedOption) return;
 
-      const isNativeDashLevel = !!(selectedOption as any).isNativeDashLevel && !!shakaRef.current;
+      const wantedHeight =
+        Number((selectedOption as any).height || 0) ||
+        (parseInt(String(cleanQualityLabel(label) || ''), 10) || 0);
+      const activeShaka = shakaRef.current;
+      const shakaTracks = activeShaka ? activeShaka.getVariantTracks() || [] : [];
+      const isNativeDashLevel = !!(selectedOption as any).isNativeDashLevel && !!activeShaka;
+      const canSwitchViaActiveShaka =
+        !isNativeDashLevel &&
+        !!activeShaka &&
+        shakaTracks.length > 1 &&
+        shakaTracks.some(shakaVariantHasAudio) &&
+        (
+          (selectedOption as any).isMasterAuto ||
+          /^Auto\b/i.test(cleanQualityLabel(label)) ||
+          (wantedHeight > 0 && shakaTracks.some((t: any) => Number(t?.height || 0) === wantedHeight && shakaVariantHasAudio(t)))
+        );
 
-      if (isNativeDashLevel) {
-        if (shakaRef.current) {
+      if (isNativeDashLevel || canSwitchViaActiveShaka) {
+        if (activeShaka) {
           currentQualityLabelRef.current = cleanQualityLabel(label);
-          if (value === '-1') {
+          const isAutoChoice = value === '-1' || !!(selectedOption as any).isMasterAuto || /^Auto\b/i.test(cleanQualityLabel(label));
+          if (isAutoChoice) {
             console.log('[SHAKA-QUALITY] Setting ABR to auto');
-            shakaRef.current.configure({ abr: { enabled: true } });
-            selectedQualityValueRef.current = '-1';
+            activeShaka.configure({ abr: { enabled: true } });
+            selectedQualityValueRef.current = isNativeDashLevel ? '-1' : value;
           } else {
-            console.log('[SHAKA-QUALITY] Setting manual quality, track id:', value);
-            shakaRef.current.configure({ abr: { enabled: false } });
-            const tracks = shakaRef.current.getVariantTracks();
-            const wantedHeight = Number((selectedOption as any).height || 0);
-            let targetTrack = tracks.find((t: any) => String(t.id) === String(value));
-            if (!targetTrack && wantedHeight > 0) {
-              const heightMatches = tracks.filter((t: any) => Number(t.height || 0) === wantedHeight);
-              targetTrack =
-                heightMatches.find((t: any) => !/av0?1/i.test(String(t.videoCodec || t.codecs || ''))) ||
-                heightMatches[0];
-            }
+            console.log('[SHAKA-QUALITY] Setting manual quality, track id:', value, 'height:', wantedHeight);
+            activeShaka.configure({ abr: { enabled: false } });
+            const activeTrack = shakaTracks.find((t: any) => t?.active) || null;
+            const targetTrack = pickShakaVariantForQuality(shakaTracks, {
+              targetId: isNativeDashLevel ? value : null,
+              targetHeight: wantedHeight,
+              activeTrack,
+            });
             if (targetTrack) {
-              shakaRef.current.selectVariantTrack(targetTrack, /* clearBuffer */ true);
-              selectedQualityValueRef.current = String(targetTrack.id);
+              activeShaka.selectVariantTrack(targetTrack, /* clearBuffer */ true);
+              selectedQualityValueRef.current = isNativeDashLevel ? String(targetTrack.id) : value;
             }
           }
           setQuality(label);
@@ -2911,13 +2999,21 @@ export default function App() {
         selectedQualityValueRef.current = matchedHttp.value;
       }
 
-      const originalSelectedValue = String(effectiveOption.originalValue || '');
-      const nextValue = String(effectiveOption.value || '');
-      if (!originalSelectedValue && (nextValue === '-1' || /^\d+$/.test(nextValue))) {
-        console.warn('[QUALITY] Ignoring invalid non-URL quality value:', nextValue);
+      const cleanedTargetLabel = cleanQualityLabel(label);
+      const sameResVariants = qualityVariantsByLabelRef.current[cleanedTargetLabel] || [];
+      const switchPlan = resolveLocalQualitySwitch({
+        option: effectiveOption,
+        currentVideoSrc: videoSrc,
+        currentAudioSrc: audioSrc,
+        currentTime: currentPos,
+        variantsForLabel: sameResVariants,
+        fallbackSourcePageUrl: activeOnlineUrlRef.current || loadedUrlInputRef.current || '',
+      });
+
+      if (switchPlan.action === 'invalid') {
+        console.warn('[QUALITY] Ignoring invalid quality option:', value, label, switchPlan.reason);
         return;
       }
-      const qualitySourceValue = originalSelectedValue || nextValue;
 
       const currentAnimeAudioTrack = animeAudioTrackMapRef.current[selectedAudioTrackId];
       if (currentAnimeAudioTrack) {
@@ -2927,7 +3023,15 @@ export default function App() {
         };
       }
 
-      if (nextValue === videoSrc && (effectiveOption.audioUrl || null) === audioSrc) {
+      if (switchPlan.action === 'noop') {
+        setQuality(switchPlan.label || label);
+        return;
+      }
+
+      const switchIsMux = isHlsMuxStreamUrl(switchPlan.nextValue);
+      const nextMuxKey = switchIsMux ? getHlsMuxIdentityKey(switchPlan.nextValue) : null;
+      const currentMuxKey = isHlsMuxStreamUrl(videoSrc) ? getHlsMuxIdentityKey(videoSrc) : null;
+      if (switchIsMux && nextMuxKey && nextMuxKey === currentMuxKey) {
         setQuality(label);
         return;
       }
@@ -2935,51 +3039,54 @@ export default function App() {
       freezeFrame();
       autoPlayPendingRef.current = true;
       setIsPlaying(true);
-      pendingRetrySeekTimeRef.current = currentPos;
-      currentQualityLabelRef.current = cleanQualityLabel(label);
+      // Mux streams are non-seekable pipes that start at 0. Restart ffmpeg at the
+      // current time with ?ss= and start the new stream from 0 while preserving display offset/duration.
+      pendingRetrySeekTimeRef.current = switchIsMux ? 0 : switchPlan.seekTime;
+      currentQualityLabelRef.current = cleanedTargetLabel;
       setQuality(label);
-      setOnlineLoadingText("");
+      setOnlineLoadingText(`Switching to ${label}...`);
       setIsOnlineLoading(true);
-
-      const electron = getElectronApi();
-      const shouldReResolveProtectedQuality = !!electron && !!originalSelectedValue;
-
-      if (shouldReResolveProtectedQuality) {
-        // Only clear preserve flag & reset player immediately when doing a full IPC re-resolve,
-        // since videoSrc won't synchronously trigger the playback effect teardown yet.
-        destroyActivePlayer();
-        preserveQualityOptionsRef.current = false;
-        preserveAudioTracksRef.current = false;
-        const qReqId = (loadRequestSeqRef.current = (loadRequestSeqRef.current || 0) + 1);
-        activeOnlineRequestIdRef.current = qReqId;
-        if (streamDrmKeysRef.current || streamDrmConfigRef.current) {
-          pendingDrmByRequestIdRef.current.set(qReqId, {
-            drmKeys: streamDrmKeysRef.current,
-            drmConfig: streamDrmConfigRef.current,
-          });
-        }
-        electron!.ipcRenderer.send('fetch-online-video', {
-          url: qualitySourceValue,
-          requestId: qReqId,
-          drmKeys: streamDrmKeysRef.current,
-          drmConfig: streamDrmConfigRef.current,
-        });
-        return;
-      }
+      activeQualityMetaRef.current = switchPlan.activeMeta;
 
       // Restrict retries on manual quality switch strictly to alternate codecs for THIS resolution,
-      // so switching to 1080p can never silently downgrade to 720p or broken /download HTML routes.
-      const cleanedTargetLabel = cleanQualityLabel(label);
-      const sameResVariants = qualityVariantsByLabelRef.current[cleanedTargetLabel] || [];
-      const filteredVariants = sameResVariants.filter((u) => !!u && u !== nextValue);
-      streamRetryUrlsRef.current = filteredVariants;
-      streamRetryTotalRef.current = filteredVariants.length;
+      // and never relaunch Playwright/Chromium via fetch-online-video during quality switching.
+      const nextRetryUrls = [...switchPlan.filteredRetryUrls];
+      if (switchIsMux && nextRetryUrls.length === 0) {
+        const masterAutoVal = (baseHttpQualityOptionsRef.current.find((o: any) => o?.isMasterAuto)?.value || '').trim();
+        if (masterAutoVal && masterAutoVal !== switchPlan.nextValue && !isHlsMuxStreamUrl(masterAutoVal)) {
+          nextRetryUrls.push(masterAutoVal);
+        }
+      }
+      streamRetryUrlsRef.current = nextRetryUrls;
+      streamRetryTotalRef.current = nextRetryUrls.length;
       streamRetryAttemptRef.current = 0;
       isRetryingStreamRef.current = false;
+      isRemoteRemuxRef.current = false;
+      hasEndedTriggeredRef.current = false;
 
-      // useEffect([videoSrc]) performs serialized Shaka MSE teardown + re-attach cleanly without race.
-      setVideoSrc(nextValue);
-      setAudioSrc(effectiveOption.audioUrl || null);
+      if (switchIsMux) {
+        if (hlsMuxDurationRef.current <= 0 && !isHlsMuxStreamUrl(videoSrc) && Number.isFinite(video.duration) && video.duration > 0) {
+          hlsMuxDurationRef.current = video.duration;
+        }
+        const maxSeek = hlsMuxDurationRef.current > 0 ? Math.max(0, hlsMuxDurationRef.current - 0.5) : Infinity;
+        const clampedSeek = Math.max(0, Math.min(switchPlan.seekTime, maxSeek));
+        const muxTarget = withHlsMuxStartTime(switchPlan.nextValue, clampedSeek);
+        const appliedOffset = getHlsMuxStartOffset(muxTarget);
+        hlsMuxSeekOffsetRef.current = appliedOffset;
+        setCurrentTime(appliedOffset);
+        if (hlsMuxDurationRef.current > 0) {
+          setDuration(hlsMuxDurationRef.current);
+        }
+        if (assInstanceRef.current) {
+          assInstanceRef.current.timeOffset = -appliedOffset + subtitleDelayRef.current;
+        }
+        setVideoSrc(muxTarget);
+      } else {
+        hlsMuxSeekOffsetRef.current = 0;
+        // useEffect([videoSrc]) performs serialized Shaka MSE teardown or native <video> src swap cleanly.
+        setVideoSrc(switchPlan.nextValue);
+      }
+      setAudioSrc(switchPlan.nextAudioUrl);
       return;
     }
 
@@ -3109,52 +3216,25 @@ export default function App() {
 
   useEffect(() => {
     const root = document.documentElement.style;
-    root.setProperty('--sub-font-size', `${subtitleFontSize}px`);
-    root.setProperty('--sub-font-family', `"${subtitleFontFamily}", sans-serif`);
-    root.setProperty('--sub-color', subtitleColor);
-    root.setProperty('--sub-font-weight', String(subtitleFontWeight));
-    root.setProperty('--sub-border-color', subtitleBorderColor);
-
-    // Background fill
-    if (subtitleBgFill === 'subtle') {
-      root.setProperty('--sub-bg-color', 'rgba(0, 0, 0, 0.45)');
-      root.setProperty('--sub-bg-padding', '4px 14px');
-      root.setProperty('--sub-border-radius', '6px');
-    } else if (subtitleBgFill === 'semi') {
-      root.setProperty('--sub-bg-color', 'rgba(0, 0, 0, 0.75)');
-      root.setProperty('--sub-bg-padding', '4px 14px');
-      root.setProperty('--sub-border-radius', '6px');
-    } else if (subtitleBgFill === 'solid') {
-      root.setProperty('--sub-bg-color', 'rgba(0, 0, 0, 0.95)');
-      root.setProperty('--sub-bg-padding', '4px 14px');
-      root.setProperty('--sub-border-radius', '6px');
-    } else {
-      root.setProperty('--sub-bg-color', 'transparent');
-      root.setProperty('--sub-bg-padding', '0px');
-      root.setProperty('--sub-border-radius', '0px');
-    }
-
-    // Text border / stroke / shadow
-    if (subtitleTextBorder === 'thin') {
-      root.setProperty('--sub-text-stroke', `1.5px ${subtitleBorderColor}`);
-      root.setProperty('--sub-text-shadow', '0 1px 3px rgba(0,0,0,0.7)');
-    } else if (subtitleTextBorder === 'medium') {
-      root.setProperty('--sub-text-stroke', `2.5px ${subtitleBorderColor}`);
-      root.setProperty('--sub-text-shadow', '0 2px 5px rgba(0,0,0,0.8)');
-    } else if (subtitleTextBorder === 'thick') {
-      root.setProperty('--sub-text-stroke', `4px ${subtitleBorderColor}`);
-      root.setProperty('--sub-text-shadow', '0 3px 8px rgba(0,0,0,0.9)');
-    } else if (subtitleTextBorder === '3d') {
-      root.setProperty('--sub-text-stroke', '0px transparent');
-      root.setProperty('--sub-text-shadow', `2px 2px 0 ${subtitleBorderColor}, 3px 3px 0 ${subtitleBorderColor}, 4px 4px 6px rgba(0,0,0,0.9)`);
-    } else if (subtitleTextBorder === 'none') {
-      root.setProperty('--sub-text-stroke', '0px transparent');
-      root.setProperty('--sub-text-shadow', 'none');
-    } else {
-      // Default: soft shadow
-      root.setProperty('--sub-text-stroke', '0px transparent');
-      root.setProperty('--sub-text-shadow', '0 0 4px rgba(0, 0, 0, 0.8), 0 2px 4px rgba(0, 0, 0, 0.8), 0 4px 10px rgba(0, 0, 0, 1)');
-    }
+    const subStyle = buildSubtitleStyleVars({
+      fontSize: subtitleFontSize,
+      fontFamily: subtitleFontFamily,
+      color: subtitleColor,
+      fontWeight: subtitleFontWeight,
+      bgFill: subtitleBgFill,
+      textBorder: subtitleTextBorder,
+      borderColor: subtitleBorderColor,
+    });
+    root.setProperty('--sub-font-size', subStyle.fontSizeCss);
+    root.setProperty('--sub-font-family', subStyle.fontFamilyCss);
+    root.setProperty('--sub-color', subStyle.color);
+    root.setProperty('--sub-font-weight', subStyle.fontWeight);
+    root.setProperty('--sub-border-color', subStyle.borderColor);
+    root.setProperty('--sub-bg-color', subStyle.bgColor);
+    root.setProperty('--sub-bg-padding', subStyle.bgPadding);
+    root.setProperty('--sub-border-radius', subStyle.borderRadius);
+    root.setProperty('--sub-text-stroke', subStyle.textStroke);
+    root.setProperty('--sub-text-shadow', subStyle.textShadow);
   }, [subtitleFontSize, subtitleFontFamily, subtitleColor, subtitleFontWeight, subtitleBgFill, subtitleTextBorder, subtitleBorderColor]);
 
   useEffect(() => {
@@ -3179,7 +3259,7 @@ export default function App() {
         setSubtitleBorderColor(String(value || '#000000'));
       } else if (key === 'subtitleSyncOffset') {
         // Stored in ms, subtitleDelay is in seconds
-        const ms = Number(value) || 0;
+        const ms = Number.isFinite(Number(value)) ? Number(value) : 0;
         setSubtitleDelay(ms / 1000);
       } else if (key === 'preferredAudioLang') {
         // Apply new preferred language to currently available tracks
@@ -3214,20 +3294,54 @@ export default function App() {
             handleAudioTrackChange(nativeDefault.index, nativeDefault.title || nativeDefault.label || '');
           }
         }
+      } else if (key === 'reducedMotion') {
+        setReducedMotion(Boolean(value));
       } else if (key === 'tooltipDelay') {
-        const delay = Number(value) || 400;
+        const delay = parseTooltipDelayMs(value);
         document.documentElement.style.setProperty('--tooltip-delay', `${delay}ms`);
       } else if (key === 'bufferTarget') {
-        const target = Number(value) || 60;
+        const target = parseBufferTargetSeconds(value);
         shakaRef.current?.configure({
           streaming: { bufferingGoal: target }
         });
       } else if (key === 'bandwidthCap') {
-        const mbps = Number(value) || 0;
+        const mbps = clampBandwidthCapMbps(value);
         const capBits = mbps > 0 ? mbps * 1_000_000 : Infinity;
-        shakaRef.current?.configure({
-          abr: { restrictions: { maxBandwidth: capBits } }
-        });
+        const shakaInst = shakaRef.current;
+        if (shakaInst) {
+          const isAutoMode = selectedQualityValueRef.current === '-1' || selectedQualityValueRef.current === 'Auto';
+          shakaInst.configure({
+            abr: { enabled: isAutoMode, restrictions: { maxBandwidth: capBits } }
+          });
+          const tracks = shakaInst.getVariantTracks?.() || [];
+          if (tracks.length > 0 && !isAutoMode) {
+            const activeTrack = tracks.find((t: any) => t?.active) || null;
+            const activeBw = Number(activeTrack?.bandwidth || activeTrack?.videoBandwidth || 0);
+            const rawCapped = pickHighestShakaVariant(tracks, capBits);
+            const audioMatchedCapped =
+              rawCapped && Number(rawCapped.height || 0) > 0 && shakaVariantHasAudio(activeTrack)
+                ? pickShakaVariantForQuality(tracks, { targetHeight: rawCapped.height, activeTrack })
+                : null;
+            const cappedVariant =
+              audioMatchedCapped &&
+              (!Number.isFinite(capBits) ||
+                Number(audioMatchedCapped.bandwidth || audioMatchedCapped.videoBandwidth || 0) <= capBits)
+                ? audioMatchedCapped
+                : rawCapped;
+            if (cappedVariant && (activeBw > capBits || !Number.isFinite(capBits))) {
+              shakaInst.selectVariantTrack(cappedVariant, true);
+              const activeFmt = (qualityOptionsRef.current?.[0]?.format || 'DASH') as any;
+              const matchingLevel = buildShakaQualityLevels(tracks, activeFmt).find(
+                (opt) => opt.levelIndex === cappedVariant.id || (cappedVariant.height > 0 && opt.height === cappedVariant.height)
+              );
+              if (matchingLevel && hasNativeMultiLevelQualityRef.current) {
+                setQuality(matchingLevel.label);
+                currentQualityLabelRef.current = matchingLevel.label;
+                selectedQualityValueRef.current = matchingLevel.value;
+              }
+            }
+          }
+        }
       } else if (key === 'audioOutputDevice') {
         const deviceId = String(value || 'default');
         audioOutputDeviceIdRef.current = deviceId;
@@ -3333,6 +3447,14 @@ export default function App() {
       }, 5000);
     };
 
+    const isActiveHlsMuxPipe = () =>
+      !isRemoteRemuxRef.current && isHlsMuxStreamUrl(videoSrcRef.current || video.currentSrc);
+    const getPipeOffset = () => {
+      if (isRemoteRemuxRef.current) return remoteRemuxSeekOffsetRef.current;
+      if (isActiveHlsMuxPipe()) return hlsMuxSeekOffsetRef.current;
+      return 0;
+    };
+
     // ── Resume-playback: throttled position saver ──
     let lastSavedPositionTime = 0;
     const SAVE_POSITION_INTERVAL = 3000; // save at most every 3 seconds
@@ -3342,23 +3464,28 @@ export default function App() {
       lastSavedPositionTime = now;
       if (localStorage.getItem('pref_resumePlayback') === 'false') return;
       const mediaId = activeOnlineUrlRef.current || currentLocalFilePathRef.current || videoSrcRef.current;
-      if (!mediaId || video.duration <= 0 || !isFinite(video.duration)) return;
-      const offset = isRemoteRemuxRef.current ? remoteRemuxSeekOffsetRef.current : 0;
+      const effectiveDur = isRemoteRemuxRef.current && remoteRemuxDurationRef.current > 0
+        ? remoteRemuxDurationRef.current
+        : (isActiveHlsMuxPipe() && hlsMuxDurationRef.current > 0 ? hlsMuxDurationRef.current : video.duration);
+      if (!mediaId || effectiveDur <= 0 || !isFinite(effectiveDur)) return;
+      const offset = getPipeOffset();
       const pos = video.currentTime + offset;
       // Don't save if near the start or end (within 5s)
-      if (pos < 5 || pos > video.duration - 5) {
-        try { localStorage.removeItem('resume_' + btoa(mediaId)); } catch { }
+      if (pos < 5 || pos > effectiveDur - 5) {
+        try {
+          for (const k of getResumeLookupKeys(mediaId)) localStorage.removeItem(k);
+        } catch { }
         return;
       }
       try {
-        localStorage.setItem('resume_' + btoa(mediaId), JSON.stringify({ pos, dur: video.duration, ts: now }));
+        localStorage.setItem(encodeResumeStorageKey(mediaId), JSON.stringify({ pos, dur: effectiveDur, ts: now }));
       } catch { }
     };
 
     const updateTime = () => {
       if (frozenTimeRef.current === null) {
-        // For remote remux, add the seek offset so the displayed time is correct
-        const offset = isRemoteRemuxRef.current ? remoteRemuxSeekOffsetRef.current : 0;
+        // For remote remux and /proxy-hls-mux pipes, add the seek offset so the displayed time is correct
+        const offset = getPipeOffset();
         setCurrentTime(video.currentTime + offset);
       }
       syncSeparateAudio();
@@ -3369,11 +3496,14 @@ export default function App() {
 
       // ── End-of-stream detection watchdog ──
       if (
-        video.duration > 0 &&
-        isFinite(video.duration) &&
-        video.currentTime >= video.duration - 0.25 &&
-        !video.paused &&
-        !hasEndedTriggeredRef.current
+        shouldTriggerNearEndWatchdog({
+          srcUrl: video.currentSrc || videoSrcRef.current,
+          isRemoteRemux: isRemoteRemuxRef.current,
+          duration: video.duration,
+          currentTime: video.currentTime,
+          paused: video.paused,
+          hasEndedTriggered: hasEndedTriggeredRef.current,
+        })
       ) {
         hasEndedTriggeredRef.current = true;
         onEnded();
@@ -3402,7 +3532,7 @@ export default function App() {
     const updateSubtitleClock = () => {
       if (frozenTimeRef.current === null) {
         setCurrentTime((prev) => {
-          const offset = isRemoteRemuxRef.current ? remoteRemuxSeekOffsetRef.current : 0;
+          const offset = getPipeOffset();
           const next = video.currentTime + offset;
           return Math.abs(prev - next) > 0.01 ? next : prev;
         });
@@ -3451,13 +3581,25 @@ export default function App() {
     };
 
     const updateDuration = () => {
-      // For remote remux, use the ffprobe-reported duration since piped streams lack Content-Length
+      const isHlsMux = isActiveHlsMuxPipe();
+      // For remote remux and chunked /proxy-hls-mux pipes, use the known total duration
+      // since fragmented streams without Content-Length report incrementally growing durations.
       if (isRemoteRemuxRef.current && remoteRemuxDurationRef.current > 0) {
         setDuration(remoteRemuxDurationRef.current);
+      } else if (isHlsMux && hlsMuxDurationRef.current > 0) {
+        setDuration(hlsMuxDurationRef.current);
+      } else if (isHlsMux && Number.isFinite(video.duration) && video.duration > 0) {
+        setDuration(video.duration + hlsMuxSeekOffsetRef.current);
       } else {
         setDuration(video.duration);
       }
-      if (video.duration === Infinity && !isRemoteRemuxRef.current) {
+      if (
+        shouldMarkStreamAsLive({
+          srcUrl: video.currentSrc || videoSrcRef.current,
+          isRemoteRemux: isRemoteRemuxRef.current,
+          duration: video.duration,
+        })
+      ) {
         setIsYoutubeLive(true);
       }
     };
@@ -3622,7 +3764,9 @@ export default function App() {
       // ── Clear saved resume position (we reached the end) ──
       const mediaId = activeOnlineUrlRef.current || currentLocalFilePathRef.current || videoSrcRef.current;
       if (mediaId) {
-        try { localStorage.removeItem('resume_' + btoa(mediaId)); } catch { }
+        try {
+          for (const k of getResumeLookupKeys(mediaId)) localStorage.removeItem(k);
+        } catch { }
       }
 
       // ── Autoplay next in queue (if preference enabled) ──
@@ -3886,22 +4030,29 @@ export default function App() {
       if (!shouldHoldFreezeForAudioSwitch(audioSwitchStateRef.current) && !isAudioSwitchingRef.current && !audioSrcRef.current && !/^https?:\/\//i.test(video.currentSrc || videoSrcRef.current)) {
         setIsOnlineLoading(false);
       }
+      const isMuxPipe = isHlsMuxStreamUrl(video.currentSrc || videoSrcRef.current);
       if (pendingRetrySeekTimeRef.current !== null) {
-        try {
-          console.log("Restoring seek time to:", pendingRetrySeekTimeRef.current);
-          const hasFiniteDuration = Number.isFinite(video.duration) && video.duration > 0;
-          video.currentTime = hasFiniteDuration
-            ? Math.min(pendingRetrySeekTimeRef.current, video.duration)
-            : pendingRetrySeekTimeRef.current;
-        } catch (e) { }
+        if (!isMuxPipe || pendingRetrySeekTimeRef.current > 0) {
+          try {
+            console.log("Restoring seek time to:", pendingRetrySeekTimeRef.current);
+            const hasFiniteDuration = Number.isFinite(video.duration) && video.duration > 0;
+            video.currentTime = hasFiniteDuration
+              ? Math.min(pendingRetrySeekTimeRef.current, video.duration)
+              : pendingRetrySeekTimeRef.current;
+          } catch (e) { }
+        }
         pendingRetrySeekTimeRef.current = null;
-      } else {
+      } else if (!isMuxPipe) {
         // ── Resume playback: restore saved position ──
         if (localStorage.getItem('pref_resumePlayback') !== 'false') {
           const mediaId = activeOnlineUrlRef.current || currentLocalFilePathRef.current || videoSrcRef.current;
           if (mediaId) {
             try {
-              const raw = localStorage.getItem('resume_' + btoa(mediaId));
+              let raw: string | null = null;
+              for (const k of getResumeLookupKeys(mediaId)) {
+                raw = localStorage.getItem(k);
+                if (raw) break;
+              }
               if (raw) {
                 const data = JSON.parse(raw);
                 if (data.pos > 5 && data.pos < (video.duration || Infinity) - 5) {
@@ -4004,8 +4155,9 @@ export default function App() {
       }
 
       const isOnline = /^https?:\/\//i.test(video.currentSrc || videoSrcRef.current || "");
-      if (!audioSrcRef.current && !isRetryingStreamRef.current && (video.paused || !isOnline)) {
+      if (!audioSrcRef.current && !isRetryingStreamRef.current && (video.paused || !isOnline || video.readyState >= 3)) {
         setIsOnlineLoading(false);
+        setOnlineLoadingText('');
       }
 
       tryAutoPlay();
@@ -4023,8 +4175,9 @@ export default function App() {
       }
 
       const isOnline = /^https?:\/\//i.test(video.currentSrc || videoSrcRef.current || "");
-      if (!audioSrcRef.current && !isRetryingStreamRef.current && (video.paused || !isOnline)) {
+      if (!audioSrcRef.current && !isRetryingStreamRef.current && (video.paused || !isOnline || video.readyState >= 3)) {
         setIsOnlineLoading(false);
+        setOnlineLoadingText('');
       }
     };
     const onRateChange = () => {
@@ -4088,6 +4241,8 @@ export default function App() {
     let handleCaptureProgress: any;
     let handleYoutubeStreamReady: any;
     let handleTlsCertRejected: any;
+    let handleStreamQualityRefreshed: any;
+    let handleStreamQualityRefreshError: any;
 
     if (electron) {
       handleTracksInfo = (_event: any, data: { audioTracks: any[]; subtitleTracks: any[] }) => {
@@ -4464,6 +4619,18 @@ export default function App() {
         remoteRemuxRawUrlRef.current = '';
         remoteRemuxSeekOffsetRef.current = 0;
 
+        const incomingDur = Number(payload?.duration || payload?.streamDuration || 0);
+        hlsMuxDurationRef.current = (!payload?.isLive && Number.isFinite(incomingDur) && incomingDur > 0) ? incomingDur : 0;
+        const streamIsHlsMux = isHlsMuxStreamUrl(streamUrl);
+        hlsMuxSeekOffsetRef.current = streamIsHlsMux ? getHlsMuxStartOffset(streamUrl) : 0;
+        if (streamIsHlsMux) {
+          setCurrentTime(hlsMuxSeekOffsetRef.current);
+          if (hlsMuxDurationRef.current > 0) {
+            setDuration(hlsMuxDurationRef.current);
+          }
+        }
+
+        hasEndedTriggeredRef.current = false;
         setVideoSrc(streamUrl);
         setAudioSrc(streamAudioUrl);
         setVideoTitle(finalTitle);
@@ -4620,15 +4787,40 @@ export default function App() {
             const selectedByLabel = !selectedByValue && selectedPayloadVal ? findQualityByLabel(cleanQualityLabel(selectedPayloadVal)) : undefined;
             const chosenOpt = selectedByValue || selectedByLabel || null;
 
+            qualityRefreshAttemptedRef.current.clear();
             if (chosenOpt) {
               selectedQualityValueRef.current = chosenOpt.value;
               currentQualityLabelRef.current = chosenOpt.label;
               setQuality(chosenOpt.label);
+              activeQualityMetaRef.current = {
+                sourcePageUrl: String((chosenOpt as any).sourcePageUrl || payload?.sourcePageUrl || activeOnlineUrlRef.current || loadedUrlInputRef.current || ''),
+                label: String((chosenOpt as any).baseLabel || chosenOpt.label || 'Source'),
+                height: Number((chosenOpt as any).height || 0),
+                originalValue: String((chosenOpt as any).originalValue || (chosenOpt as any).originalUrl || ''),
+                originalUrl: String((chosenOpt as any).originalUrl || (chosenOpt as any).originalValue || chosenOpt.value || ''),
+                resolvedUrl: String((chosenOpt as any).resolvedUrl || (chosenOpt as any).originalValue || chosenOpt.value || ''),
+                proxyRouteId: (chosenOpt as any).proxyRouteId || null,
+                isProtected: Boolean((chosenOpt as any).isProtected || (chosenOpt as any).isSigned || (chosenOpt as any).proxyRouteId || /\/proxy\b/i.test(streamUrl)),
+                isSigned: Boolean((chosenOpt as any).isSigned || (chosenOpt as any).isProtected),
+                value: chosenOpt.value,
+              };
             } else {
               selectedQualityValueRef.current = streamUrl || "Auto";
               currentQualityLabelRef.current = "Auto";
               setQuality("Auto");
               if (qOpts.length === 0) setFormat("UND");
+              activeQualityMetaRef.current = {
+                sourcePageUrl: String(payload?.sourcePageUrl || activeOnlineUrlRef.current || loadedUrlInputRef.current || ''),
+                label: 'Auto',
+                height: 0,
+                originalValue: String(payload?.originalUrl || ''),
+                originalUrl: String(payload?.originalUrl || streamUrl),
+                resolvedUrl: String(payload?.resolvedUrl || payload?.originalUrl || streamUrl),
+                proxyRouteId: null,
+                isProtected: /\/proxy\b/i.test(streamUrl),
+                isSigned: false,
+                value: streamUrl,
+              };
             }
 
             if (qOpts.length > 1 && chosenOpt?.label !== 'Auto') {
@@ -4637,11 +4829,24 @@ export default function App() {
               preserveQualityOptionsRef.current = false;
             }
           } else {
+            qualityRefreshAttemptedRef.current.clear();
             baseHttpQualityOptionsRef.current = [];
             setQualityOptions([{ label: "undefined", value: "undefined", format: "UND" }]);
             selectedQualityValueRef.current = "undefined";
             currentQualityLabelRef.current = "undefined";
             setQuality("undefined");
+            activeQualityMetaRef.current = {
+              sourcePageUrl: String(payload?.sourcePageUrl || activeOnlineUrlRef.current || loadedUrlInputRef.current || ''),
+              label: 'Source',
+              height: 0,
+              originalValue: String(payload?.originalUrl || ''),
+              originalUrl: String(payload?.originalUrl || streamUrl),
+              resolvedUrl: String(payload?.resolvedUrl || payload?.originalUrl || streamUrl),
+              proxyRouteId: null,
+              isProtected: /\/proxy\b/i.test(streamUrl),
+              isSigned: false,
+              value: streamUrl,
+            };
           }
         }
 
@@ -4668,30 +4873,33 @@ export default function App() {
         if (videoRef.current) {
           const restorePendingSeek = () => {
             if (pendingSeekTime !== null && videoRef.current) {
-              try {
-                console.log("Restoring seek time to:", pendingSeekTime);
-                videoRef.current.currentTime = Math.min(
-                  pendingSeekTime,
-                  videoRef.current.duration || pendingSeekTime
-                );
-              } catch { }
+              if (!isHlsMuxStreamUrl(streamUrl)) {
+                try {
+                  console.log("Restoring seek time to:", pendingSeekTime);
+                  videoRef.current.currentTime = Math.min(
+                    pendingSeekTime,
+                    videoRef.current.duration || pendingSeekTime
+                  );
+                } catch { }
+              }
               pendingRetrySeekTimeRef.current = null;
             }
             videoRef.current?.removeEventListener("loadedmetadata", restorePendingSeek);
           };
 
           videoRef.current.addEventListener("loadedmetadata", restorePendingSeek);
-          if (!isManifestTransport) {
+          // If streamUrl differs from the current state value, the videoSrc effect loads it.
+          // Loading here too would abort the first request (kills the /proxy-hls-mux ffmpeg pipe).
+          const stateWillReloadVideo = streamUrl !== videoSrcRef.current;
+          if (!isManifestTransport && !stateWillReloadVideo) {
             videoRef.current.src = streamUrl;
             videoRef.current.load();
-          }
-          if (!isManifestTransport) {
             tryAutoPlay();
           }
         }
       };
 
-      handleStreamError = (_event: any, data: { message?: string, isRateLimit?: boolean }) => {
+      handleStreamError = (_event: any, data: { message?: string, isRateLimit?: boolean, isRestricted?: boolean, title?: string, sourcePageUrl?: string }) => {
         resetTrackUiState();
         baseHttpQualityOptionsRef.current = [];
         preserveQualityOptionsRef.current = false;
@@ -4712,7 +4920,14 @@ export default function App() {
         setFormat("UND");
         isYoutubeStreamRef.current = false;
 
-        if (data?.isRateLimit) {
+        if (data?.isRestricted) {
+          setVideoTitle(message);
+          setRestrictedMediaNotify({
+            title: data?.title || "Restricted Content",
+            message: message,
+            url: data?.sourcePageUrl || activeOnlineUrlRef.current || loadedUrlInputRef.current || '',
+          });
+        } else if (data?.isRateLimit) {
           setVideoTitle(message);
           setYtdlpRateLimitNotify(true);
         } else if (plPlayingEntryIdRef.current && activePlaylistIdRef.current) {
@@ -4743,6 +4958,97 @@ export default function App() {
         setTlsCertPrompt(data);
       };
 
+      handleStreamQualityRefreshed = (_event: any, data: any) => {
+        const refreshedUrl = String(data?.url || data?.newUrl || '').trim();
+        if (!refreshedUrl) return;
+        isRetryingStreamRef.current = false;
+        const seekTime = Number.isFinite(Number(data?.currentTime))
+          ? Number(data.currentTime)
+          : ((videoRef.current?.currentTime || 0) + (isHlsMuxStreamUrl(videoSrcRef.current) ? hlsMuxSeekOffsetRef.current : 0));
+        const refreshedIsMux = isHlsMuxStreamUrl(refreshedUrl);
+        pendingRetrySeekTimeRef.current = refreshedIsMux ? 0 : seekTime;
+
+        if (Array.isArray(data?.qualities) && data.qualities.length > 0) {
+          const refreshedOpts = data.qualities.map((q: any) => {
+            const url = String(q.value || q.url || refreshedUrl);
+            const rawLabel = String(q.label || 'Source');
+            return {
+              ...q,
+              label: cleanQualityLabel(rawLabel),
+              rawLabel,
+              value: url,
+              format: detectFormat(url, rawLabel, q.format),
+            };
+          });
+          baseHttpQualityOptionsRef.current = refreshedOpts;
+          qualityOptionsRef.current = refreshedOpts;
+          setQualityOptions(refreshedOpts);
+          const matchedOpt = matchQualityOptionByUrl(refreshedUrl, refreshedOpts) || refreshedOpts[0];
+          if (matchedOpt) {
+            selectedQualityValueRef.current = matchedOpt.value;
+            currentQualityLabelRef.current = matchedOpt.label;
+            setQuality(matchedOpt.label);
+            activeQualityMetaRef.current = {
+              sourcePageUrl: String(data?.sourcePageUrl || (matchedOpt as any).sourcePageUrl || activeOnlineUrlRef.current || ''),
+              label: String((matchedOpt as any).baseLabel || matchedOpt.label || 'Source'),
+              height: Number((matchedOpt as any).height || 0),
+              originalValue: String((matchedOpt as any).originalValue || data?.originalUrl || ''),
+              originalUrl: String((matchedOpt as any).originalUrl || data?.originalUrl || refreshedUrl),
+              resolvedUrl: String((matchedOpt as any).resolvedUrl || data?.originalUrl || refreshedUrl),
+              proxyRouteId: (matchedOpt as any).proxyRouteId || null,
+              isProtected: true,
+              isSigned: true,
+              value: matchedOpt.value,
+            };
+          }
+        } else {
+          selectedQualityValueRef.current = refreshedUrl;
+          if (activeQualityMetaRef.current) {
+            activeQualityMetaRef.current = {
+              ...activeQualityMetaRef.current,
+              value: refreshedUrl,
+              originalUrl: String(data?.originalUrl || activeQualityMetaRef.current.originalUrl),
+            };
+          }
+        }
+
+        autoPlayPendingRef.current = true;
+        setIsPlaying(true);
+        setOnlineLoadingText('Loading refreshed stream...');
+        setIsOnlineLoading(true);
+        if (refreshedIsMux) {
+          const maxSeek = hlsMuxDurationRef.current > 0 ? Math.max(0, hlsMuxDurationRef.current - 0.5) : Infinity;
+          const clampedSeek = Math.max(0, Math.min(seekTime, maxSeek));
+          const targetUrl = withHlsMuxStartTime(refreshedUrl, clampedSeek);
+          const appliedOffset = getHlsMuxStartOffset(targetUrl);
+          hlsMuxSeekOffsetRef.current = appliedOffset;
+          setCurrentTime(appliedOffset);
+          if (hlsMuxDurationRef.current > 0) {
+            setDuration(hlsMuxDurationRef.current);
+          }
+          if (assInstanceRef.current) {
+            assInstanceRef.current.timeOffset = -appliedOffset + subtitleDelayRef.current;
+          }
+          setVideoSrc(targetUrl);
+        } else {
+          hlsMuxSeekOffsetRef.current = 0;
+          setVideoSrc(refreshedUrl);
+        }
+      };
+
+      handleStreamQualityRefreshError = (_event: any, data: { message?: string; sourcePageUrl?: string }) => {
+        isRetryingStreamRef.current = false;
+        unfreezeFrame(true);
+        setIsOnlineLoading(false);
+        setOnlineLoadingText('');
+        setIsPlaying(false);
+        setVideoTitle('Stream unavailable (HTTP 403)');
+        setScrapeFailedNotify({
+          url: data?.sourcePageUrl || activeOnlineUrlRef.current || loadedUrlInputRef.current || '',
+          reason: data?.message || 'Quality stream blocked or expired (HTTP 403).',
+        });
+      };
+
       electron.ipcRenderer.on("capture-progress", handleCaptureProgress);
       electron.ipcRenderer.on("tls-certificate-rejected", handleTlsCertRejected);
       electron.ipcRenderer.on("media-tracks-info", handleTracksInfo);
@@ -4752,6 +5058,8 @@ export default function App() {
       electron.ipcRenderer.on("media-stream-ready", handleStreamReady);
       electron.ipcRenderer.on("stream-error", handleStreamError);
       electron.ipcRenderer.on("local-track-error", handleLocalTrackError);
+      electron.ipcRenderer.on("stream-quality-refreshed", handleStreamQualityRefreshed);
+      electron.ipcRenderer.on("stream-quality-refresh-error", handleStreamQualityRefreshError);
 
       handleYoutubeStreamReady = (_event: any, data: any) => {
         // Guard: if the user switched to a local file, ignore stale stream responses
@@ -4884,6 +5192,8 @@ export default function App() {
         electron.ipcRenderer.removeListener("media-stream-ready", handleStreamReady);
         electron.ipcRenderer.removeListener("stream-error", handleStreamError);
         electron.ipcRenderer.removeListener("local-track-error", handleLocalTrackError);
+        electron.ipcRenderer.removeListener("stream-quality-refreshed", handleStreamQualityRefreshed);
+        electron.ipcRenderer.removeListener("stream-quality-refresh-error", handleStreamQualityRefreshError);
         electron.ipcRenderer.removeListener("capture-progress", handleCaptureProgress);
         electron.ipcRenderer.removeListener("tls-certificate-rejected", handleTlsCertRejected);
         electron.ipcRenderer.removeListener("youtube-stream-ready", handleYoutubeStreamReady);
@@ -5048,6 +5358,13 @@ export default function App() {
       setFormat("UND");
       setQualityOptions([{ label: "Auto", value: "Auto" }]);
       hasNativeMultiLevelQualityRef.current = false;
+      if (data?.isRestricted) {
+        setRestrictedMediaNotify({
+          title: data?.title || "Restricted Content",
+          message: message,
+          url: data?.sourcePageUrl || activeOnlineUrlRef.current || loadedUrlInputRef.current || '',
+        });
+      }
     };
 
     // Fired while main process runs Playwright to resolve a MISSING POT dubbed URL.
@@ -5466,10 +5783,48 @@ export default function App() {
     }
   }, [freezeFrame]);
 
+  const performHlsMuxSeek = useCallback((rawSeekTime: number) => {
+    const activeUrl = videoSrcRef.current || videoRef.current?.currentSrc || '';
+    if (!isHlsMuxStreamUrl(activeUrl)) return;
+    const maxDur = hlsMuxDurationRef.current > 0 ? Math.max(0, hlsMuxDurationRef.current - 0.5) : Infinity;
+    const clamped = Math.max(0, Math.min(Number.isFinite(rawSeekTime) ? rawSeekTime : 0, maxDur));
+    const nextSrc = withHlsMuxStartTime(activeUrl, clamped);
+    const appliedOffset = getHlsMuxStartOffset(nextSrc);
+
+    if (nextSrc === activeUrl && videoRef.current && videoRef.current.currentTime < 1) {
+      hlsMuxSeekOffsetRef.current = appliedOffset;
+      setCurrentTime(appliedOffset);
+      return;
+    }
+
+    hlsMuxSeekOffsetRef.current = appliedOffset;
+    setCurrentTime(appliedOffset);
+    hasEndedTriggeredRef.current = false;
+    setIsOnlineLoading(true);
+    setOnlineLoadingText("");
+    freezeFrame();
+    autoPlayPendingRef.current = true;
+    pendingRetrySeekTimeRef.current = 0;
+
+    if (nextSrc === activeUrl && videoRef.current) {
+      videoRef.current.src = nextSrc;
+      videoRef.current.load();
+      tryAutoPlay();
+    } else {
+      setVideoSrc(nextSrc);
+    }
+
+    if (assInstanceRef.current) {
+      assInstanceRef.current.timeOffset = -appliedOffset + subtitleDelayRef.current;
+    }
+  }, [freezeFrame, tryAutoPlay]);
+
   const seekTo = useCallback((time: number) => {
     if (!videoRef.current) return;
     if (isRemoteRemuxRef.current) {
       performRemoteRemuxSeek(time);
+    } else if (isHlsMuxStreamUrl(videoSrcRef.current || videoRef.current.currentSrc)) {
+      performHlsMuxSeek(time);
     } else {
       videoRef.current.currentTime = time;
       if (audioRef.current && audioSrcRef.current) {
@@ -5484,7 +5839,7 @@ export default function App() {
         }
       }
     }
-  }, [performRemoteRemuxSeek]);
+  }, [performRemoteRemuxSeek, performHlsMuxSeek]);
 
   const goToNextChapter = useCallback(() => {
     if (!chapters.length) return;
@@ -5531,6 +5886,8 @@ export default function App() {
     isRemoteRemuxRef,
     remoteRemuxSeekOffsetRef,
     remoteRemuxDurationRef,
+    hlsMuxSeekOffsetRef,
+    hlsMuxDurationRef,
     isAudioBufferingSeekRef,
     bufferStallPlaybackRateRef,
     playNextEntryRef,
@@ -5572,6 +5929,7 @@ export default function App() {
     handlePlayPause,
     togglePip,
     performRemoteRemuxSeek,
+    performHlsMuxSeek,
     triggerRipple,
     showStatus,
     goToNextChapter,
@@ -5622,12 +5980,18 @@ export default function App() {
   const handleProgressClick = (e: React.MouseEvent<HTMLDivElement>) => {
     if (!progressAreaRef.current || !videoRef.current) return;
     const rect = progressAreaRef.current.getBoundingClientRect();
-    const percent = (e.clientX - rect.left) / rect.width;
-    const effectiveDuration = isRemoteRemuxRef.current ? remoteRemuxDurationRef.current : duration;
+    const percent = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+    const isMuxPipe = !isRemoteRemuxRef.current && isHlsMuxStreamUrl(videoSrcRef.current || videoRef.current.currentSrc);
+    const effectiveDuration = isRemoteRemuxRef.current
+      ? remoteRemuxDurationRef.current
+      : (isMuxPipe && hlsMuxDurationRef.current > 0 ? hlsMuxDurationRef.current : duration);
+    if (!Number.isFinite(effectiveDuration) || effectiveDuration <= 0) return;
     const seekTime = percent * effectiveDuration;
 
     if (isRemoteRemuxRef.current) {
       performRemoteRemuxSeek(seekTime);
+    } else if (isMuxPipe) {
+      performHlsMuxSeek(seekTime);
     } else {
       videoRef.current.currentTime = seekTime;
       if (audioRef.current && audioSrcRef.current) {
@@ -5799,7 +6163,7 @@ export default function App() {
   const VolumeIcon = isMuted || volume === 0 ? VolumeX : volume < 0.5 ? Volume1 : Volume2;
 
   return (
-    <>
+    <MotionConfig reducedMotion={reducedMotion ? "always" : "user"}>
       <style>{`
         .spinner {
           width: 38px;
@@ -5830,6 +6194,14 @@ export default function App() {
             stroke-dasharray: 90, 150;
             stroke-dashoffset: -35px;
           }
+        }
+        .reduced-motion .spinner {
+          animation: rotate 3.6s linear infinite !important;
+        }
+        .reduced-motion .path {
+          animation: none !important;
+          stroke-dasharray: 90, 150;
+          stroke-dashoffset: -35px;
         }
 
         .settings-scroll-area::-webkit-scrollbar {
@@ -6086,6 +6458,8 @@ export default function App() {
           }}
           ytdlpRateLimitNotify={ytdlpRateLimitNotify}
           onCloseRateLimit={() => setYtdlpRateLimitNotify(false)}
+          restrictedMediaNotify={restrictedMediaNotify}
+          onCloseRestrictedMedia={() => setRestrictedMediaNotify(null)}
         />
 
         <div
@@ -6098,7 +6472,6 @@ export default function App() {
           <video
             id="main-video"
             ref={videoRef}
-            src={(!isHlsSource && !isDashSource) ? videoSrc || undefined : undefined}
             playsInline
             preload="auto"
             onError={stableHandleVideoError}
@@ -7076,6 +7449,6 @@ export default function App() {
       {/* ── Preferences Panel ── */}
       <SettingsPanel isOpen={isPrefsOpen} onClose={() => setIsPrefsOpen(false)} initialCategory={prefsCategory} />
 
-    </>
+    </MotionConfig>
   );
 }

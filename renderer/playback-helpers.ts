@@ -361,3 +361,237 @@ export function evaluateAudioSwitchReadiness(
 export function finishAudioSwitch(currentSeq: number): AudioSwitchState {
   return createAudioSwitchState(currentSeq);
 }
+
+export interface QualityOptionRecord {
+  label: string;
+  baseLabel?: string;
+  value: string;
+  originalUrl?: string;
+  originalValue?: string;
+  resolvedUrl?: string;
+  audioUrl?: string | null;
+  height?: number;
+  format?: string;
+  sourcePageUrl?: string;
+  proxyRouteId?: string | null;
+  isProtected?: boolean;
+  isSigned?: boolean;
+  isNativeDashLevel?: boolean;
+}
+
+export interface ActiveQualityMeta {
+  sourcePageUrl: string;
+  label: string;
+  height: number;
+  originalValue: string;
+  originalUrl: string;
+  resolvedUrl: string;
+  proxyRouteId: string | null;
+  isProtected: boolean;
+  isSigned: boolean;
+  value: string;
+}
+
+export type QualitySwitchPlan =
+  | { action: 'invalid'; reason: string }
+  | { action: 'noop'; label: string }
+  | {
+      action: 'swap-local';
+      nextValue: string;
+      nextAudioUrl: string | null;
+      seekTime: number;
+      filteredRetryUrls: string[];
+      activeMeta: ActiveQualityMeta;
+    };
+
+export function isHlsMuxStreamUrl(url: string | null | undefined): boolean {
+  const raw = String(url || '').trim();
+  if (!raw) return false;
+  try {
+    const parsed = new URL(raw, 'http://127.0.0.1');
+    const path = parsed.pathname.toLowerCase();
+    return path === '/proxy-hls-mux' || path === '/api/proxy-hls-mux';
+  } catch {
+    return false;
+  }
+}
+
+// /proxy-hls-mux streams are non-seekable pipes that always start at 0.
+// To switch quality mid-playback, start ffmpeg at the current time instead.
+export function withHlsMuxStartTime(url: string, seconds: number): string {
+  if (!isHlsMuxStreamUrl(url)) return url;
+  try {
+    const parsed = new URL(url);
+    const sec = Number(seconds);
+    if (Number.isFinite(sec) && sec >= 1) {
+      parsed.searchParams.set('ss', sec.toFixed(2));
+    } else {
+      parsed.searchParams.delete('ss');
+    }
+    return parsed.toString();
+  } catch {
+    return url;
+  }
+}
+
+export function getHlsMuxStartOffset(url: string | null | undefined): number {
+  if (!isHlsMuxStreamUrl(url)) return 0;
+  try {
+    const parsed = new URL(String(url || '').trim(), 'http://127.0.0.1');
+    const sec = Number(parsed.searchParams.get('ss') || '0');
+    return Number.isFinite(sec) && sec > 0 ? sec : 0;
+  } catch {
+    return 0;
+  }
+}
+
+export function getHlsMuxIdentityKey(url: string | null | undefined): string | null {
+  if (!isHlsMuxStreamUrl(url)) return null;
+  try {
+    const parsed = new URL(String(url || '').trim(), 'http://127.0.0.1');
+    const video = parsed.searchParams.get('video') || '';
+    const audio = parsed.searchParams.get('audio') || '';
+    const format = (parsed.searchParams.get('format') || 'mp4').toLowerCase();
+    return `${format}::${video}::${audio}`;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Avoid re-assigning `video.src` and calling `video.load()` when the element is already
+ * loading or holding the exact same URL (which aborts active chunked `/proxy-hls-mux` pipes).
+ */
+export function shouldLoadNativeVideoSrc(params: {
+  currentSrcAttr: string | null | undefined;
+  nextSrc: string | null | undefined;
+  networkState: number;
+  waitedForShaka?: boolean;
+}): boolean {
+  const next = String(params.nextSrc || '').trim();
+  if (!next) return false;
+  if (params.waitedForShaka) return true;
+  const attr = String(params.currentSrcAttr || '').trim();
+  // HTMLMediaElement.NETWORK_EMPTY === 0
+  if (attr === next && params.networkState !== 0) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Chunked FFmpeg mux/remux pipes report incremental `video.duration` as fragments arrive.
+ * Do not trigger the synthetic near-end `onEnded()` watchdog on them; rely on the browser's
+ * real `ended` event once the stream finishes.
+ */
+export function shouldTriggerNearEndWatchdog(params: {
+  srcUrl: string | null | undefined;
+  isRemoteRemux: boolean;
+  duration: number;
+  currentTime: number;
+  paused: boolean;
+  hasEndedTriggered: boolean;
+}): boolean {
+  if (params.isRemoteRemux || isHlsMuxStreamUrl(params.srcUrl)) return false;
+  return (
+    params.duration > 0 &&
+    Number.isFinite(params.duration) &&
+    params.currentTime >= params.duration - 0.25 &&
+    !params.paused &&
+    !params.hasEndedTriggered
+  );
+}
+
+/**
+ * Chunked FFmpeg pipes without a finalized duration can transiently report `Infinity`
+ * without being a live broadcast.
+ */
+export function shouldMarkStreamAsLive(params: {
+  srcUrl: string | null | undefined;
+  isRemoteRemux: boolean;
+  duration: number;
+}): boolean {
+  return params.duration === Infinity && !params.isRemoteRemux && !isHlsMuxStreamUrl(params.srcUrl);
+}
+
+export function resolveLocalQualitySwitch(params: {
+  option: QualityOptionRecord | null | undefined;
+  currentVideoSrc: string;
+  currentAudioSrc: string | null;
+  currentTime: number;
+  variantsForLabel?: string[];
+  fallbackSourcePageUrl?: string;
+}): QualitySwitchPlan {
+  const {
+    option,
+    currentVideoSrc,
+    currentAudioSrc,
+    currentTime,
+    variantsForLabel = [],
+    fallbackSourcePageUrl = '',
+  } = params;
+
+  if (!option) {
+    return { action: 'invalid', reason: 'missing-option' };
+  }
+
+  const originalValue = String(option.originalValue || option.originalUrl || '');
+  const nextValue = String(option.value || '').trim();
+  if (!nextValue || (!originalValue && (nextValue === '-1' || /^\d+$/.test(nextValue)))) {
+    return { action: 'invalid', reason: 'non-url-quality-value' };
+  }
+
+  const nextAudioUrl = option.audioUrl || null;
+  if (nextValue === currentVideoSrc && nextAudioUrl === (currentAudioSrc || null)) {
+    return { action: 'noop', label: option.label };
+  }
+
+  const filteredRetryUrls = variantsForLabel.filter((u) => !!u && u !== nextValue);
+  const parsedHeight = Number(option.height || 0) || (() => {
+    const m = String(option.label || '').match(/(\d{3,4})p/i);
+    return m ? Number(m[1]) : 0;
+  })();
+
+  const activeMeta: ActiveQualityMeta = {
+    sourcePageUrl: String(option.sourcePageUrl || fallbackSourcePageUrl || ''),
+    label: String(option.baseLabel || option.label || 'Source'),
+    height: parsedHeight,
+    originalValue,
+    originalUrl: String(option.originalUrl || originalValue || nextValue),
+    resolvedUrl: String(option.resolvedUrl || originalValue || nextValue),
+    proxyRouteId: option.proxyRouteId || null,
+    isProtected: Boolean(option.isProtected || option.isSigned || option.proxyRouteId || /\/proxy\b/i.test(nextValue)),
+    isSigned: Boolean(option.isSigned || option.isProtected),
+    value: nextValue,
+  };
+
+  return {
+    action: 'swap-local',
+    nextValue,
+    nextAudioUrl,
+    seekTime: Number.isFinite(currentTime) && currentTime >= 0 ? currentTime : 0,
+    filteredRetryUrls,
+    activeMeta,
+  };
+}
+
+export function shouldAttemptProtectedRefresh(params: {
+  failedUrl: string;
+  meta: ActiveQualityMeta | null | undefined;
+  attemptedUrls: Set<string>;
+}): boolean {
+  const { failedUrl, meta, attemptedUrls } = params;
+  const cleanFailed = String(failedUrl || '').trim();
+  if (!cleanFailed || !meta) return false;
+  if (!meta.sourcePageUrl || !/^https?:\/\//i.test(meta.sourcePageUrl)) return false;
+  const looksProtected = Boolean(
+    meta.isProtected ||
+    meta.isSigned ||
+    meta.proxyRouteId ||
+    /\/proxy\b/i.test(cleanFailed)
+  );
+  if (!looksProtected) return false;
+  if (attemptedUrls.has(cleanFailed)) return false;
+  return true;
+}
+

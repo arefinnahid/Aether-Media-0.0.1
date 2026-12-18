@@ -7,202 +7,31 @@ import {
   ClosedCaptioning, CaseUpper
 } from './icons';
 import { getElectronApi } from './electron-bridge';
+import {
+  loadScrapingOptionsFromStorage,
+  publishScrapingOptionsUpdate,
+  type ScrapingOptions,
+} from './hooks/useScrapingOptions';
+import {
+  type AetherPreferences,
+  type PrefKey,
+  type SettingsMode,
+  savePref,
+  loadAllPrefs,
+  loadSettingsMode,
+  saveSettingsMode,
+  normalizeVrProjection,
+  normalizeVrEye,
+  clampVrFov,
+  clampVrSensitivity,
+  buildSubtitleStyleVars,
+  getShortcutDefinitions,
+} from './preferences/settings-utils';
+
+export type { AetherPreferences };
 
 // Compile-time feature flag: true when built with `npm run build:pw`
 declare const __AETHER_PW__: boolean;
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Types
-// ─────────────────────────────────────────────────────────────────────────────
-
-export interface AetherPreferences {
-  // Playback
-  resumePlayback: boolean;
-  autoplayNext: boolean;
-  defaultSpeed: number;
-  seekStep: number;
-
-  // Video
-  hardwareAcceleration: boolean;
-
-  // Audio
-  audioOutputDevice: string;
-  preferredAudioLang: string;
-
-  // Subtitles
-  subtitleFontSize: number;
-  subtitleFontFamily: string;
-  subtitleColor: string;
-  subtitleFontWeight: number;
-  subtitleBgFill: string;
-  subtitleTextBorder: string;
-  subtitleBorderColor: string;
-  subtitleRenderQuality: number;
-  subtitleSyncOffset: number;
-
-  // Downloads
-  downloadSavePath: string;
-  downloadOutputFormat: 'mp4' | 'mkv' | 'original';
-  maxConcurrentDownloads: number;
-  downloadProxy: string;
-  downloadThreads: number;
-  downloadAdaptiveThreads: boolean;
-  downloadMaxRetries: number;
-  downloadMemoryBudget: number;
-  downloadWriteBuffer: number;
-  downloadSpeedSmoothing: 'smooth' | 'balanced' | 'responsive';
-  downloadDiskSpaceCheck: boolean;
-  downloadMultiAudioPolicy: 'pause_ask' | 'skip_failed_dubs';
-  recRemuxEnabled: boolean;
-  recOutputFormat: 'mp4' | 'mkv' | 'webm';
-  recBitratePreset: 'high' | 'medium' | 'low';
-
-  // Network  // ADVANCED
-  bufferTarget: number;
-  bandwidthCap: number;
-
-  // Interface
-  reducedMotion: boolean;
-  tooltipDelay: number;
-}
-
-const PREF_DEFAULTS: AetherPreferences = {
-  resumePlayback: true,
-  autoplayNext: true,
-  defaultSpeed: 1,
-  seekStep: 5,
-  hardwareAcceleration: true,
-  subtitleFontSize: 28,
-  subtitleFontFamily: 'Google Sans',
-  subtitleColor: '#ffffff',
-  subtitleFontWeight: 400,
-  subtitleBgFill: 'none',
-  subtitleTextBorder: 'thick',
-  subtitleBorderColor: '#000000',
-  subtitleRenderQuality: 1.0,
-  preferredAudioLang: 'media',
-  subtitleSyncOffset: 0,
-  audioOutputDevice: 'default',
-  downloadSavePath: '',
-  downloadOutputFormat: 'mp4',
-  maxConcurrentDownloads: 3,
-  downloadProxy: '',
-  downloadThreads: 16,
-  downloadAdaptiveThreads: true,
-  downloadMaxRetries: 10,
-  downloadMemoryBudget: 64,
-  downloadWriteBuffer: 512,
-  downloadSpeedSmoothing: 'balanced',
-  downloadDiskSpaceCheck: true,
-  downloadMultiAudioPolicy: 'pause_ask',
-  recRemuxEnabled: true,
-  recOutputFormat: 'mp4',
-  recBitratePreset: 'high',
-  bufferTarget: 15,        // ADVANCED
-  bandwidthCap: 0,         // ADVANCED — 0 = unlimited
-  reducedMotion: false,
-  tooltipDelay: 400,
-};
-
-type PrefKey = keyof AetherPreferences;
-
-// ── Persistence Helpers ──
-
-const LS_PREFIX = 'pref_';
-
-function loadPref<K extends PrefKey>(key: K): AetherPreferences[K] {
-  try {
-    let raw = localStorage.getItem(LS_PREFIX + key);
-    if (key === 'downloadSavePath' && (!raw || raw === '')) {
-      raw = localStorage.getItem('dl_save_path');
-    } else if (key === 'downloadOutputFormat' && raw === null) {
-      raw = localStorage.getItem('dl_output_format');
-      if (raw === null) {
-        const legacyRec = localStorage.getItem('rec_output_format');
-        if (legacyRec === 'mp4' || legacyRec === 'mkv') raw = legacyRec;
-      }
-    } else if (key === 'downloadProxy' && (raw === null || raw === '')) {
-      raw = localStorage.getItem('dl_proxy');
-    } else if (key === 'downloadThreads' && raw === null) {
-      raw = localStorage.getItem('dl_threads');
-    } else if (key === 'downloadAdaptiveThreads' && raw === null) {
-      raw = localStorage.getItem('dl_adaptive_threads');
-    } else if (key === 'downloadMaxRetries' && raw === null) {
-      raw = localStorage.getItem('dl_max_retries');
-    } else if (key === 'downloadMemoryBudget' && raw === null) {
-      raw = localStorage.getItem('dl_memory_budget');
-    } else if (key === 'downloadWriteBuffer' && raw === null) {
-      raw = localStorage.getItem('dl_write_buffer');
-    } else if (key === 'downloadSpeedSmoothing' && raw === null) {
-      raw = localStorage.getItem('dl_speed_smoothing');
-    } else if (key === 'downloadDiskSpaceCheck' && raw === null) {
-      raw = localStorage.getItem('dl_disk_space_check');
-    } else if (key === 'downloadMultiAudioPolicy' && raw === null) {
-      raw = localStorage.getItem('dl_multi_audio_policy');
-    } else if (key === 'recRemuxEnabled' && raw === null) {
-      raw = localStorage.getItem('rec_remux_enabled');
-    } else if (key === 'recOutputFormat' && raw === null) {
-      raw = localStorage.getItem('rec_output_format');
-    } else if (key === 'recBitratePreset' && raw === null) {
-      raw = localStorage.getItem('rec_bitrate_preset');
-    } else if (key === 'bufferTarget' && (raw === null || raw === '20' || raw === '60')) {
-      return 15 as AetherPreferences[K];
-    }
-    if (raw === null) return PREF_DEFAULTS[key];
-    const def = PREF_DEFAULTS[key];
-    if (typeof def === 'boolean') return (raw === 'true') as AetherPreferences[K];
-    if (typeof def === 'number') {
-      const n = Number(raw);
-      return (isNaN(n) ? def : n) as AetherPreferences[K];
-    }
-    return raw as AetherPreferences[K];
-  } catch {
-    return PREF_DEFAULTS[key];
-  }
-}
-
-function savePref<K extends PrefKey>(key: K, value: AetherPreferences[K]) {
-  try {
-    localStorage.setItem(LS_PREFIX + key, String(value));
-    if (key === 'downloadSavePath') {
-      localStorage.setItem('dl_save_path', String(value));
-    } else if (key === 'downloadOutputFormat') {
-      localStorage.setItem('dl_output_format', String(value));
-    } else if (key === 'downloadProxy') {
-      localStorage.setItem('dl_proxy', String(value));
-    } else if (key === 'downloadThreads') {
-      localStorage.setItem('dl_threads', String(value));
-    } else if (key === 'downloadAdaptiveThreads') {
-      localStorage.setItem('dl_adaptive_threads', String(value));
-    } else if (key === 'downloadMaxRetries') {
-      localStorage.setItem('dl_max_retries', String(value));
-    } else if (key === 'downloadMemoryBudget') {
-      localStorage.setItem('dl_memory_budget', String(value));
-    } else if (key === 'downloadWriteBuffer') {
-      localStorage.setItem('dl_write_buffer', String(value));
-    } else if (key === 'downloadSpeedSmoothing') {
-      localStorage.setItem('dl_speed_smoothing', String(value));
-    } else if (key === 'downloadDiskSpaceCheck') {
-      localStorage.setItem('dl_disk_space_check', String(value));
-    } else if (key === 'downloadMultiAudioPolicy') {
-      localStorage.setItem('dl_multi_audio_policy', String(value));
-    } else if (key === 'recRemuxEnabled') {
-      localStorage.setItem('rec_remux_enabled', String(value));
-    } else if (key === 'recOutputFormat') {
-      localStorage.setItem('rec_output_format', String(value));
-    } else if (key === 'recBitratePreset') {
-      localStorage.setItem('rec_bitrate_preset', String(value));
-    }
-  } catch { /* quota exceeded — ignore */ }
-}
-
-function loadAllPrefs(): AetherPreferences {
-  const prefs = { ...PREF_DEFAULTS };
-  for (const key of Object.keys(PREF_DEFAULTS) as PrefKey[]) {
-    (prefs as Record<string, unknown>)[key] = loadPref(key);
-  }
-  return prefs;
-}
 
 // ── Sub-components ──
 
@@ -270,10 +99,10 @@ interface Category {
 
 const CATEGORIES: Category[] = [
   { id: 'playback', label: 'Playback', group: 'Media', icon: PlayIcon, keywords: ['resume', 'autoplay', 'speed', 'seek', 'buffer', 'health', 'hls', 'dash', 'streaming'] },
-  { id: 'video', label: 'Video', group: 'Media', icon: Video, keywords: ['hardware', 'acceleration', 'decoding', 'gpu', 'backend', 'display'] },
+  { id: 'video', label: 'Video', group: 'Media', icon: Video, keywords: ['hardware', 'acceleration', 'decoding', 'gpu', 'backend', 'display', 'vr', '360', 'fov', 'projection', 'stereo', 'eye', 'invert', 'sensitivity'] },
   { id: 'audio', label: 'Audio', group: 'Media', icon: Volume1, keywords: ['audio', 'device', 'speaker', 'headphone', 'output', 'sound', 'language', 'track'] },
-  { id: 'subtitles', label: 'Subtitles', group: 'Media', icon: ClosedCaptioning, keywords: ['subtitle', 'font', 'size', 'color', 'shadow', 'border', 'ass', 'sync', 'offset', 'delay', 'caption', 'style', 'typography'] },
-  { id: 'downloads', label: 'Downloads', group: 'System', icon: Download, keywords: ['save', 'location', 'path', 'concurrent', 'folder', 'proxy', 'threads', 'retry', 'buffer', 'memory', 'speed', 'recording', 'remux', 'bitrate', 'disk', 'avc'] },
+  { id: 'subtitles', label: 'Subtitles', group: 'Media', icon: ClosedCaptioning, keywords: ['subtitle', 'font', 'size', 'color', 'shadow', 'border', 'ass', 'sync', 'offset', 'delay', 'caption', 'style', 'typography', 'weight', 'background', 'quality', 'stroke', 'outline'] },
+  { id: 'downloads', label: 'Downloads', group: 'System', icon: Download, keywords: ['save', 'location', 'path', 'concurrent', 'folder', 'proxy', 'threads', 'retry', 'retries', 'buffer', 'memory', 'speed', 'recording', 'remux', 'bitrate', 'disk', 'avc', 'format', 'mkv', 'mp4', 'webm', 'multi-track', 'dubs', 'adaptive'] },
   { id: 'network', label: 'Streaming & Network', group: 'System', icon: Globe, keywords: ['buffer', 'health', 'target', 'streaming', 'hls', 'dash', 'bandwidth', 'cap', 'limit'] },
   { id: 'interface', label: 'Interface', group: 'System', icon: Monitor, keywords: ['motion', 'tooltip', 'reduce', 'animation'] },
   { id: 'shortcuts', label: 'Shortcuts', group: 'System', icon: KeyboardIcon, keywords: ['keyboard', 'key', 'hotkey', 'shortcut'] },
@@ -283,7 +112,7 @@ const CATEGORIES: Category[] = [
     label: 'Scraping',
     group: 'System' as const,
     icon: Globe,
-    keywords: ['playwright', 'browser', 'headless', 'headful', 'scrape', 'chrome', 'stealth', 'timeout']
+    keywords: ['playwright', 'browser', 'headless', 'headful', 'scrape', 'chrome', 'stealth', 'adblock', 'timeout']
   }] : []),
 ];
 
@@ -300,36 +129,7 @@ const CATEGORY_TITLES: Record<CategoryId, string> = {
   scraping: 'Scraping Engine',
 };
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Keyboard shortcut data for the Shortcuts panel
-// ─────────────────────────────────────────────────────────────────────────────
-
-const SHORTCUTS: Array<{ label: string; keys: string }> = [
-  { label: 'Play / Pause', keys: 'Space / K' },
-  { label: 'Seek Forward 5s', keys: '→ / L' },
-  { label: 'Seek Backward 5s', keys: '← / J' },
-  { label: 'Seek Forward 30s', keys: 'Shift + →' },
-  { label: 'Seek Backward 30s', keys: 'Shift + ←' },
-  { label: 'Volume Up', keys: '↑' },
-  { label: 'Volume Down', keys: '↓' },
-  { label: 'Mute / Unmute', keys: 'M' },
-  { label: 'Fullscreen', keys: 'F' },
-  { label: 'Picture-in-Picture', keys: 'I' },
-  { label: 'Cycle Subtitles', keys: 'V' },
-  { label: 'Cycle Audio Tracks', keys: 'A' },
-  { label: 'Reset Speed', keys: 'Backspace' },
-  { label: 'Increase Speed', keys: 'Shift + >' },
-  { label: 'Decrease Speed', keys: 'Shift + <' },
-  { label: 'Frame Forward', keys: '. (paused)' },
-  { label: 'Frame Backward', keys: ', (paused)' },
-  { label: 'Subtitle Delay −', keys: 'G' },
-  { label: 'Subtitle Delay +', keys: 'H' },
-  { label: 'Jump to 0–90%', keys: '0–9' },
-  { label: 'Toggle Downloads', keys: 'Ctrl + D' },
-  { label: 'Settings Panel', keys: 'Ctrl + ,' },
-  { label: 'Media Info', keys: 'Ctrl + I' },
-  { label: 'Quick Settings', keys: 'Ctrl + Shift + S' },
-];
+// Shortcuts are generated dynamically via getShortcutDefinitions(prefs.seekStep).
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Props
@@ -347,10 +147,23 @@ interface SettingsPanelProps {
 
 export const SettingsPanel: React.FC<SettingsPanelProps> = ({ isOpen, onClose, initialCategory }) => {
   // ── State ──
-  const [prefs, setPrefs] = useState<AetherPreferences>(loadAllPrefs);
+  const [prefs, setPrefs] = useState<AetherPreferences>(() => loadAllPrefs());
   const [activeCategory, setActiveCategory] = useState<CategoryId>(initialCategory || 'playback');
   const [searchQuery, setSearchQuery] = useState('');
-  const [mode, setMode] = useState<'simple' | 'advanced'>('simple');
+  const [mode, setMode] = useState<SettingsMode>(() => loadSettingsMode());
+  const [vrState, setVrState] = useState(() => ({
+    projection: normalizeVrProjection(localStorage.getItem('pref_vrProjection')),
+    eye: normalizeVrEye(localStorage.getItem('pref_vrEye')),
+    fov: clampVrFov(localStorage.getItem('pref_vrFov')),
+    sensitivity: clampVrSensitivity(localStorage.getItem('pref_vrSensitivity')),
+    invertY: localStorage.getItem('pref_vrInvertY') === 'true',
+  }));
+  const [scrapingState, setScrapingState] = useState<ScrapingOptions>(() => loadScrapingOptionsFromStorage());
+
+  const handleSetMode = useCallback((nextMode: SettingsMode) => {
+    setMode(nextMode);
+    saveSettingsMode(nextMode);
+  }, []);
 
   useEffect(() => {
     if (isOpen && initialCategory) {
@@ -369,33 +182,50 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ isOpen, onClose, i
     return () => window.removeEventListener('open-settings', handleOpenSettings);
   }, []);
   const [hwRestartRequired, setHwRestartRequired] = useState(false);
-  const [, setForceRender] = useState(0); // used by scraping panel to re-read localStorage
+  const bootHwAccelRef = useRef<boolean | null>(null);
 
   // ── Refs ──
   const panelRef = useRef<HTMLDivElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
   const previousFocusRef = useRef<HTMLElement | null>(null);
 
-  // ── Sync hardware acceleration state from main process on mount ──
-  useEffect(() => {
+  const syncHardwareAcceleration = useCallback(() => {
     const electron = getElectronApi();
     if (electron?.ipcRenderer?.invoke) {
       electron.ipcRenderer.invoke('get-hardware-acceleration').then((enabled: unknown) => {
         if (typeof enabled === 'boolean') {
+          if (bootHwAccelRef.current === null) {
+            bootHwAccelRef.current = enabled;
+          }
+          savePref('hardwareAcceleration', enabled);
           setPrefs(prev => ({ ...prev, hardwareAcceleration: enabled }));
         }
       }).catch(() => { });
     }
   }, []);
 
+  // ── Sync hardware acceleration state from main process on mount ──
+  useEffect(() => {
+    syncHardwareAcceleration();
+  }, [syncHardwareAcceleration]);
+
   // ── Sync latest prefs whenever opened ──
   useEffect(() => {
     if (isOpen) {
       setPrefs(loadAllPrefs());
+      setVrState({
+        projection: normalizeVrProjection(localStorage.getItem('pref_vrProjection')),
+        eye: normalizeVrEye(localStorage.getItem('pref_vrEye')),
+        fov: clampVrFov(localStorage.getItem('pref_vrFov')),
+        sensitivity: clampVrSensitivity(localStorage.getItem('pref_vrSensitivity')),
+        invertY: localStorage.getItem('pref_vrInvertY') === 'true',
+      });
+      setScrapingState(loadScrapingOptionsFromStorage());
+      syncHardwareAcceleration();
     }
-  }, [isOpen]);
+  }, [isOpen, syncHardwareAcceleration]);
 
-  // ── Listen to pref_changed events across panels ──
+  // ── Listen to pref_changed, vr-settings-changed, and scraping-options-changed events ──
   useEffect(() => {
     const onPrefChanged = (e: Event) => {
       const ce = e as CustomEvent<{ key: PrefKey; value: any }>;
@@ -403,8 +233,32 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ isOpen, onClose, i
         setPrefs(prev => ({ ...prev, [ce.detail.key]: ce.detail.value }));
       }
     };
+    const onVrChanged = (e: Event) => {
+      const { key, value } = (e as CustomEvent).detail || {};
+      if (key === 'vrProjection') setVrState(prev => ({ ...prev, projection: normalizeVrProjection(value) }));
+      else if (key === 'vrEye') setVrState(prev => ({ ...prev, eye: normalizeVrEye(value) }));
+      else if (key === 'vrFov') setVrState(prev => ({ ...prev, fov: clampVrFov(value) }));
+      else if (key === 'vrSensitivity') setVrState(prev => ({ ...prev, sensitivity: clampVrSensitivity(value) }));
+      else if (key === 'vrInvertY') setVrState(prev => ({ ...prev, invertY: Boolean(value) }));
+    };
+    const onScrapingChanged = (e: Event) => {
+      const detail = (e as CustomEvent<Partial<ScrapingOptions>>)?.detail;
+      if (!detail) return;
+      setScrapingState(prev => ({
+        headless: typeof detail.headless === 'boolean' ? detail.headless : prev.headless,
+        stealth: typeof detail.stealth === 'boolean' ? detail.stealth : prev.stealth,
+        adblock: typeof detail.adblock === 'boolean' ? detail.adblock : prev.adblock,
+        timeout: typeof detail.timeout === 'number' && detail.timeout > 0 ? detail.timeout : prev.timeout,
+      }));
+    };
     window.addEventListener('pref_changed', onPrefChanged);
-    return () => window.removeEventListener('pref_changed', onPrefChanged);
+    window.addEventListener('vr-settings-changed', onVrChanged);
+    window.addEventListener('scraping-options-changed', onScrapingChanged);
+    return () => {
+      window.removeEventListener('pref_changed', onPrefChanged);
+      window.removeEventListener('vr-settings-changed', onVrChanged);
+      window.removeEventListener('scraping-options-changed', onScrapingChanged);
+    };
   }, []);
 
   // ── Pref updater ──
@@ -418,19 +272,52 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ isOpen, onClose, i
       if (electron?.ipcRenderer?.invoke) {
         electron.ipcRenderer.invoke('set-hardware-acceleration', value).catch(() => { });
       }
-      setHwRestartRequired(true);
-    } else if (key === 'maxConcurrentDownloads') {
-      const electron = getElectronApi();
-      if (electron?.ipcRenderer?.send) {
-        electron.ipcRenderer.send('set-max-concurrent-downloads', Number(value) || 3);
-      }
-    } else if (key === 'downloadProxy') {
-      const electron = getElectronApi();
-      if (electron?.ipcRenderer?.send) {
-        electron.ipcRenderer.send('set-downloader-proxy', String(value || ''));
+      if (bootHwAccelRef.current !== null) {
+        setHwRestartRequired(Boolean(value) !== bootHwAccelRef.current);
+      } else {
+        setHwRestartRequired(true);
       }
     }
   }, []);
+
+  const updateVrSetting = useCallback((key: 'vrProjection' | 'vrEye' | 'vrFov' | 'vrSensitivity' | 'vrInvertY', rawVal: unknown) => {
+    if (key === 'vrProjection') {
+      const v = normalizeVrProjection(rawVal);
+      localStorage.setItem('pref_vrProjection', v);
+      setVrState(prev => ({ ...prev, projection: v }));
+      window.dispatchEvent(new CustomEvent('vr-settings-changed', { detail: { key, value: v } }));
+    } else if (key === 'vrEye') {
+      const v = normalizeVrEye(rawVal);
+      localStorage.setItem('pref_vrEye', v);
+      setVrState(prev => ({ ...prev, eye: v }));
+      window.dispatchEvent(new CustomEvent('vr-settings-changed', { detail: { key, value: v } }));
+    } else if (key === 'vrFov') {
+      const v = clampVrFov(rawVal);
+      localStorage.setItem('pref_vrFov', String(v));
+      setVrState(prev => ({ ...prev, fov: v }));
+      window.dispatchEvent(new CustomEvent('vr-settings-changed', { detail: { key, value: v } }));
+    } else if (key === 'vrSensitivity') {
+      const v = clampVrSensitivity(rawVal);
+      localStorage.setItem('pref_vrSensitivity', String(v));
+      setVrState(prev => ({ ...prev, sensitivity: v }));
+      window.dispatchEvent(new CustomEvent('vr-settings-changed', { detail: { key, value: v } }));
+    } else if (key === 'vrInvertY') {
+      const v = Boolean(rawVal);
+      localStorage.setItem('pref_vrInvertY', String(v));
+      setVrState(prev => ({ ...prev, invertY: v }));
+      window.dispatchEvent(new CustomEvent('vr-settings-changed', { detail: { key, value: v } }));
+    }
+  }, []);
+
+  const updateScrapingSetting = useCallback((patch: Partial<ScrapingOptions>) => {
+    setScrapingState(prev => {
+      const next: ScrapingOptions = { ...prev, ...patch };
+      publishScrapingOptionsUpdate(next);
+      return next;
+    });
+  }, []);
+
+  const shortcutList = useMemo(() => getShortcutDefinitions(prefs.seekStep), [prefs.seekStep]);
 
   // ── Reduced motion sync ──
   useEffect(() => {
@@ -784,24 +671,35 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ isOpen, onClose, i
               </div>
             </div>
 
-            <div className="sp-section">
-              <div className="sp-section-title">Streaming & Buffer Health</div>
-              <div className="sp-row">
-                <div>
-                  <div className="sp-row-label">Default buffer health (HLS & DASH)</div>
-                  <div className="sp-row-desc">Seconds of media to buffer ahead (prevents stalls during online playback)</div>
+            {mode === 'advanced' ? (
+              <div className="sp-section">
+                <div className="sp-section-title">
+                  Streaming & Buffer Health <span className="sp-badge-adv">Advanced</span>
                 </div>
-                <SettingsSlider
-                  id="pref-playback-buffer-target"
-                  value={prefs.bufferTarget}
-                  min={5}
-                  max={120}
-                  step={5}
-                  unit="s"
-                  onChange={(v) => updatePref('bufferTarget', v)}
-                />
+                <div className="sp-row">
+                  <div>
+                    <div className="sp-row-label">Default buffer health (HLS & DASH)</div>
+                    <div className="sp-row-desc">Seconds of media to buffer ahead (prevents stalls during online playback)</div>
+                  </div>
+                  <SettingsSlider
+                    id="pref-playback-buffer-target"
+                    value={prefs.bufferTarget}
+                    min={5}
+                    max={120}
+                    step={5}
+                    unit="s"
+                    onChange={(v) => updatePref('bufferTarget', v)}
+                  />
+                </div>
               </div>
-            </div>
+            ) : (
+              <div className="sp-advanced-banner">
+                <span>Buffer health tuning is available in Advanced mode.</span>
+                <button type="button" onClick={() => handleSetMode('advanced')}>
+                  Switch to Advanced
+                </button>
+              </div>
+            )}
           </>
         );
 
@@ -872,12 +770,8 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ isOpen, onClose, i
                       { label: 'Equi-Angular Cubemap', value: 'eac' },
                       { label: 'Standard Cubemap', value: 'cubemap' },
                     ]}
-                    value={localStorage.getItem('pref_vrProjection') || 'equirectangular'}
-                    onChange={(v: string) => {
-                      localStorage.setItem('pref_vrProjection', v);
-                      window.dispatchEvent(new CustomEvent('vr-settings-changed', { detail: { key: 'vrProjection', value: v } }));
-                      setForceRender(c => c + 1);
-                    }}
+                    value={vrState.projection}
+                    onChange={(v: string) => updateVrSetting('vrProjection', v)}
                   />
                 </div>
               </div>
@@ -894,12 +788,8 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ isOpen, onClose, i
                       { label: 'Left Eye', value: 'left' },
                       { label: 'Right Eye', value: 'right' },
                     ]}
-                    value={localStorage.getItem('pref_vrEye') || 'mono'}
-                    onChange={(v: string) => {
-                      localStorage.setItem('pref_vrEye', v);
-                      window.dispatchEvent(new CustomEvent('vr-settings-changed', { detail: { key: 'vrEye', value: v } }));
-                      setForceRender(c => c + 1);
-                    }}
+                    value={vrState.eye}
+                    onChange={(v: string) => updateVrSetting('vrEye', v)}
                   />
                 </div>
               </div>
@@ -911,16 +801,12 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ isOpen, onClose, i
                 </div>
                 <SettingsSlider
                   id="pref-vr-fov"
-                  value={Number(localStorage.getItem('pref_vrFov')) || 90}
+                  value={vrState.fov}
                   min={30}
                   max={120}
                   step={1}
                   unit="°"
-                  onChange={(v) => {
-                    localStorage.setItem('pref_vrFov', String(v));
-                    window.dispatchEvent(new CustomEvent('vr-settings-changed', { detail: { key: 'vrFov', value: v } }));
-                    setForceRender(c => c + 1);
-                  }}
+                  onChange={(v) => updateVrSetting('vrFov', v)}
                 />
               </div>
 
@@ -931,16 +817,12 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ isOpen, onClose, i
                 </div>
                 <SettingsSlider
                   id="pref-vr-sensitivity"
-                  value={Number(localStorage.getItem('pref_vrSensitivity')) || 1.0}
+                  value={vrState.sensitivity}
                   min={0.1}
                   max={3.0}
                   step={0.1}
                   formatValue={(v) => `${v.toFixed(1)}×`}
-                  onChange={(v) => {
-                    localStorage.setItem('pref_vrSensitivity', String(v));
-                    window.dispatchEvent(new CustomEvent('vr-settings-changed', { detail: { key: 'vrSensitivity', value: v } }));
-                    setForceRender(c => c + 1);
-                  }}
+                  onChange={(v) => updateVrSetting('vrSensitivity', v)}
                 />
               </div>
 
@@ -951,12 +833,8 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ isOpen, onClose, i
                 </div>
                 <SettingsToggle
                   id="pref-vr-invert-y"
-                  checked={localStorage.getItem('pref_vrInvertY') === 'true'}
-                  onChange={(v) => {
-                    localStorage.setItem('pref_vrInvertY', String(v));
-                    window.dispatchEvent(new CustomEvent('vr-settings-changed', { detail: { key: 'vrInvertY', value: v } }));
-                    setForceRender(c => c + 1);
-                  }}
+                  checked={vrState.invertY}
+                  onChange={(v) => updateVrSetting('vrInvertY', v)}
                 />
               </div>
 
@@ -1036,50 +914,63 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ isOpen, onClose, i
               <div className="sp-section-title">Subtitle Appearance</div>
 
               {/* Live Subtitle Preview Box */}
-              <div
-                style={{
-                  position: 'relative',
-                  width: '100%',
-                  height: 106,
-                  minHeight: 106,
-                  maxHeight: 106,
-                  padding: '16px 20px',
-                  borderRadius: 12,
-                  background: 'linear-gradient(135deg, rgba(255, 255, 255, 0.05) 0%, rgba(255, 255, 255, 0.015) 100%), rgba(18, 18, 18, 0.72)',
-                  border: '1px solid rgba(255, 255, 255, 0.1)',
-                  backdropFilter: 'blur(20px)',
-                  WebkitBackdropFilter: 'blur(20px)',
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  marginBottom: 16,
-                  overflow: 'hidden',
-                  boxShadow: '0 8px 30px rgba(0, 0, 0, 0.4), inset 0 1px 0 rgba(255, 255, 255, 0.08)'
-                }}
-              >
-                <div
-                  style={{
-                    fontFamily: `"${prefs.subtitleFontFamily}", sans-serif`,
-                    fontSize: `${Math.round(14 + ((prefs.subtitleFontSize - 14) / (52 - 14)) * 11)}px`,
-                    fontWeight: prefs.subtitleFontWeight,
-                    color: prefs.subtitleColor,
-                    backgroundColor: prefs.subtitleBgFill === 'subtle' ? 'rgba(0, 0, 0, 0.45)' : prefs.subtitleBgFill === 'semi' ? 'rgba(0, 0, 0, 0.75)' : prefs.subtitleBgFill === 'solid' ? 'rgba(0, 0, 0, 0.95)' : 'transparent',
-                    padding: prefs.subtitleBgFill !== 'none' ? '4px 14px' : '0px',
-                    borderRadius: prefs.subtitleBgFill !== 'none' ? '6px' : '0px',
-                    WebkitTextStroke: prefs.subtitleTextBorder === 'thin' ? `1.5px ${prefs.subtitleBorderColor}` : prefs.subtitleTextBorder === 'medium' ? `2.5px ${prefs.subtitleBorderColor}` : prefs.subtitleTextBorder === 'thick' ? `4px ${prefs.subtitleBorderColor}` : '0px transparent',
-                    paintOrder: 'stroke fill',
-                    textShadow: prefs.subtitleTextBorder === 'thin' ? '0 1px 3px rgba(0,0,0,0.7)' : prefs.subtitleTextBorder === 'medium' ? '0 2px 5px rgba(0,0,0,0.8)' : prefs.subtitleTextBorder === 'thick' ? '0 3px 8px rgba(0,0,0,0.9)' : prefs.subtitleTextBorder === '3d' ? `2px 2px 0 ${prefs.subtitleBorderColor}, 3px 3px 0 ${prefs.subtitleBorderColor}, 4px 4px 6px rgba(0,0,0,0.9)` : prefs.subtitleTextBorder === 'none' ? 'none' : '0 0 4px rgba(0,0,0,0.8), 0 2px 4px rgba(0,0,0,0.8), 0 4px 10px rgba(0,0,0,1)',
-                    textAlign: 'center',
-                    lineHeight: 1.35,
-                    maxWidth: '92%',
-                    transition: 'font-size 0.22s cubic-bezier(0.2, 0.8, 0.2, 1), color 0.15s ease, background-color 0.15s ease, text-shadow 0.15s ease',
-                    willChange: 'font-size',
-                    userSelect: 'none'
-                  }}
-                >
-                  The quick brown fox jumps over the lazy dog.
-                </div>
-              </div>
+              {(() => {
+                const previewStyle = buildSubtitleStyleVars({
+                  fontSize: prefs.subtitleFontSize,
+                  fontFamily: prefs.subtitleFontFamily,
+                  color: prefs.subtitleColor,
+                  fontWeight: prefs.subtitleFontWeight,
+                  bgFill: prefs.subtitleBgFill,
+                  textBorder: prefs.subtitleTextBorder,
+                  borderColor: prefs.subtitleBorderColor,
+                });
+                return (
+                  <div
+                    style={{
+                      position: 'relative',
+                      width: '100%',
+                      height: 106,
+                      minHeight: 106,
+                      maxHeight: 106,
+                      padding: '16px 20px',
+                      borderRadius: 12,
+                      background: 'linear-gradient(135deg, rgba(255, 255, 255, 0.05) 0%, rgba(255, 255, 255, 0.015) 100%), rgba(18, 18, 18, 0.72)',
+                      border: '1px solid rgba(255, 255, 255, 0.1)',
+                      backdropFilter: 'blur(20px)',
+                      WebkitBackdropFilter: 'blur(20px)',
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      marginBottom: 16,
+                      overflow: 'hidden',
+                      boxShadow: '0 8px 30px rgba(0, 0, 0, 0.4), inset 0 1px 0 rgba(255, 255, 255, 0.08)'
+                    }}
+                  >
+                    <div
+                      style={{
+                        fontFamily: previewStyle.fontFamilyCss,
+                        fontSize: `${Math.round(14 + ((prefs.subtitleFontSize - 14) / (52 - 14)) * 11)}px`,
+                        fontWeight: prefs.subtitleFontWeight,
+                        color: previewStyle.color,
+                        backgroundColor: previewStyle.bgColor,
+                        padding: previewStyle.bgPadding,
+                        borderRadius: previewStyle.borderRadius,
+                        WebkitTextStroke: previewStyle.textStroke,
+                        paintOrder: 'stroke fill',
+                        textShadow: previewStyle.textShadow,
+                        textAlign: 'center',
+                        lineHeight: 1.35,
+                        maxWidth: '92%',
+                        transition: 'font-size 0.22s cubic-bezier(0.2, 0.8, 0.2, 1), color 0.15s ease, background-color 0.15s ease, text-shadow 0.15s ease',
+                        willChange: 'font-size',
+                        userSelect: 'none'
+                      }}
+                    >
+                      The quick brown fox jumps over the lazy dog.
+                    </div>
+                  </div>
+                );
+              })()}
 
               {/* Font Family with CaseUpper Icon */}
               <div className="sp-row">
@@ -1291,26 +1182,37 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ isOpen, onClose, i
               </div>
             </div>
 
-            <div className="sp-section">
-              <div className="sp-section-title">Rendering Engine</div>
-              <div className="sp-row">
-                <div>
-                  <div className="sp-row-label">ASS render quality</div>
-                  <div className="sp-row-desc">Canvas resolution & sharpness for styled ASS/SSA subtitles</div>
+            {mode === 'advanced' ? (
+              <div className="sp-section">
+                <div className="sp-section-title">
+                  Rendering Engine <span className="sp-badge-adv">Advanced</span>
                 </div>
-                <div style={{ width: 220 }}>
-                  <CustomSelect
-                    options={[
-                      { value: '1', label: 'Full (1.0x — sharpest)' },
-                      { value: '0.75', label: 'Balanced (0.75x)' },
-                      { value: '0.5', label: 'Performance (0.5x)' },
-                    ]}
-                    value={String(prefs.subtitleRenderQuality || 1.0)}
-                    onChange={(v: string) => updatePref('subtitleRenderQuality', parseFloat(v) || 1.0)}
-                  />
+                <div className="sp-row">
+                  <div>
+                    <div className="sp-row-label">ASS render quality</div>
+                    <div className="sp-row-desc">Canvas resolution & sharpness for styled ASS/SSA subtitles</div>
+                  </div>
+                  <div style={{ width: 220 }}>
+                    <CustomSelect
+                      options={[
+                        { value: '1', label: 'Full (1.0x — sharpest)' },
+                        { value: '0.75', label: 'Balanced (0.75x)' },
+                        { value: '0.5', label: 'Performance (0.5x)' },
+                      ]}
+                      value={String(prefs.subtitleRenderQuality || 1.0)}
+                      onChange={(v: string) => updatePref('subtitleRenderQuality', parseFloat(v) || 1.0)}
+                    />
+                  </div>
                 </div>
               </div>
-            </div>
+            ) : (
+              <div className="sp-advanced-banner">
+                <span>ASS canvas rendering resolution options are in Advanced mode.</span>
+                <button type="button" onClick={() => handleSetMode('advanced')}>
+                  Switch to Advanced
+                </button>
+              </div>
+            )}
           </>
         );
 
@@ -1393,93 +1295,101 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ isOpen, onClose, i
               </div>
             </div>
 
-            <div className="sp-section">
-              <div className="sp-section-title">Connection Engine</div>
-              <div className="sp-row">
-                <div>
-                  <div className="sp-row-label">Max threads</div>
-                  <div className="sp-row-desc">Parallel download connections per file</div>
-                </div>
-                <div style={{ width: 240 }}>
-                  <CustomSelect
-                    options={dlThreadOptions}
-                    value={prefs.downloadThreads}
-                    onChange={(v) => updatePref('downloadThreads', Number(v))}
-                  />
-                </div>
-              </div>
+            {mode === 'advanced' && (
+              <>
+                <div className="sp-section">
+                  <div className="sp-section-title">
+                    Connection Engine <span className="sp-badge-adv">Advanced</span>
+                  </div>
+                  <div className="sp-row">
+                    <div>
+                      <div className="sp-row-label">Max threads</div>
+                      <div className="sp-row-desc">Parallel download connections per file</div>
+                    </div>
+                    <div style={{ width: 240 }}>
+                      <CustomSelect
+                        options={dlThreadOptions}
+                        value={prefs.downloadThreads}
+                        onChange={(v) => updatePref('downloadThreads', Number(v))}
+                      />
+                    </div>
+                  </div>
 
-              <div className="sp-row">
-                <div>
-                  <div className="sp-row-label">Adaptive threads</div>
-                  <div className="sp-row-desc">Auto-adjust thread count based on file size</div>
-                </div>
-                <SettingsToggle
-                  id="pref-adaptive-threads"
-                  checked={prefs.downloadAdaptiveThreads}
-                  onChange={(v) => updatePref('downloadAdaptiveThreads', v)}
-                />
-              </div>
+                  <div className="sp-row">
+                    <div>
+                      <div className="sp-row-label">Adaptive threads</div>
+                      <div className="sp-row-desc">Auto-adjust thread count based on file size</div>
+                    </div>
+                    <SettingsToggle
+                      id="pref-adaptive-threads"
+                      checked={prefs.downloadAdaptiveThreads}
+                      onChange={(v) => updatePref('downloadAdaptiveThreads', v)}
+                    />
+                  </div>
 
-              <div className="sp-row">
-                <div>
-                  <div className="sp-row-label">Max retries per segment</div>
-                  <div className="sp-row-desc">Circuit breaker after consecutive failures</div>
+                  <div className="sp-row">
+                    <div>
+                      <div className="sp-row-label">Max retries per segment</div>
+                      <div className="sp-row-desc">Circuit breaker after consecutive failures</div>
+                    </div>
+                    <div style={{ width: 240 }}>
+                      <CustomSelect
+                        options={dlRetryOptions}
+                        value={prefs.downloadMaxRetries}
+                        onChange={(v) => updatePref('downloadMaxRetries', Number(v))}
+                      />
+                    </div>
+                  </div>
                 </div>
-                <div style={{ width: 240 }}>
-                  <CustomSelect
-                    options={dlRetryOptions}
-                    value={prefs.downloadMaxRetries}
-                    onChange={(v) => updatePref('downloadMaxRetries', Number(v))}
-                  />
-                </div>
-              </div>
-            </div>
 
-            <div className="sp-section">
-              <div className="sp-section-title">Performance</div>
-              <div className="sp-row">
-                <div>
-                  <div className="sp-row-label">Memory budget</div>
-                  <div className="sp-row-desc">Global write buffer limit across downloads</div>
-                </div>
-                <div style={{ width: 240 }}>
-                  <CustomSelect
-                    options={dlMemoryOptions}
-                    value={prefs.downloadMemoryBudget}
-                    onChange={(v) => updatePref('downloadMemoryBudget', Number(v))}
-                  />
-                </div>
-              </div>
+                <div className="sp-section">
+                  <div className="sp-section-title">
+                    Performance <span className="sp-badge-adv">Advanced</span>
+                  </div>
+                  <div className="sp-row">
+                    <div>
+                      <div className="sp-row-label">Memory budget</div>
+                      <div className="sp-row-desc">Global write buffer limit across downloads</div>
+                    </div>
+                    <div style={{ width: 240 }}>
+                      <CustomSelect
+                        options={dlMemoryOptions}
+                        value={prefs.downloadMemoryBudget}
+                        onChange={(v) => updatePref('downloadMemoryBudget', Number(v))}
+                      />
+                    </div>
+                  </div>
 
-              <div className="sp-row">
-                <div>
-                  <div className="sp-row-label">Write buffer size</div>
-                  <div className="sp-row-desc">Coalesce chunks before disk flush</div>
-                </div>
-                <div style={{ width: 240 }}>
-                  <CustomSelect
-                    options={dlWriteBufferOptions}
-                    value={prefs.downloadWriteBuffer}
-                    onChange={(v) => updatePref('downloadWriteBuffer', Number(v))}
-                  />
-                </div>
-              </div>
+                  <div className="sp-row">
+                    <div>
+                      <div className="sp-row-label">Write buffer size</div>
+                      <div className="sp-row-desc">Coalesce chunks before disk flush</div>
+                    </div>
+                    <div style={{ width: 240 }}>
+                      <CustomSelect
+                        options={dlWriteBufferOptions}
+                        value={prefs.downloadWriteBuffer}
+                        onChange={(v) => updatePref('downloadWriteBuffer', Number(v))}
+                      />
+                    </div>
+                  </div>
 
-              <div className="sp-row">
-                <div>
-                  <div className="sp-row-label">Speed display smoothing</div>
-                  <div className="sp-row-desc">Throughput calculation smoothing response</div>
+                  <div className="sp-row">
+                    <div>
+                      <div className="sp-row-label">Speed display smoothing</div>
+                      <div className="sp-row-desc">Throughput calculation smoothing response</div>
+                    </div>
+                    <div style={{ width: 240 }}>
+                      <CustomSelect
+                        options={dlSpeedSmoothingOptions}
+                        value={prefs.downloadSpeedSmoothing}
+                        onChange={(v) => updatePref('downloadSpeedSmoothing', v as any)}
+                      />
+                    </div>
+                  </div>
                 </div>
-                <div style={{ width: 240 }}>
-                  <CustomSelect
-                    options={dlSpeedSmoothingOptions}
-                    value={prefs.downloadSpeedSmoothing}
-                    onChange={(v) => updatePref('downloadSpeedSmoothing', v as any)}
-                  />
-                </div>
-              </div>
-            </div>
+              </>
+            )}
 
             <div className="sp-section">
               <div className="sp-section-title">Live Recording</div>
@@ -1526,78 +1436,101 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ isOpen, onClose, i
               </div>
             </div>
 
-            <div className="sp-section">
-              <div className="sp-section-title">Safety</div>
-              <div className="sp-row">
-                <div>
-                  <div className="sp-row-label">Disk space check</div>
-                  <div className="sp-row-desc">Verify free disk space before starting download</div>
+            {mode === 'advanced' ? (
+              <div className="sp-section">
+                <div className="sp-section-title">
+                  Safety <span className="sp-badge-adv">Advanced</span>
                 </div>
-                <SettingsToggle
-                  id="pref-disk-space"
-                  checked={prefs.downloadDiskSpaceCheck}
-                  onChange={(v) => updatePref('downloadDiskSpaceCheck', v)}
-                />
-              </div>
-
-              <div className="sp-row">
-                <div>
-                  <div className="sp-row-label">Multi-track failure policy</div>
-                  <div className="sp-row-desc">Behavior when an optional audio dub fails during download</div>
-                </div>
-                <div style={{ width: 240 }}>
-                  <CustomSelect
-                    options={dlMultiAudioPolicyOptions}
-                    value={prefs.downloadMultiAudioPolicy}
-                    onChange={(v) => updatePref('downloadMultiAudioPolicy', v as any)}
+                <div className="sp-row">
+                  <div>
+                    <div className="sp-row-label">Disk space check</div>
+                    <div className="sp-row-desc">Verify free disk space before starting download</div>
+                  </div>
+                  <SettingsToggle
+                    id="pref-disk-space"
+                    checked={prefs.downloadDiskSpaceCheck}
+                    onChange={(v) => updatePref('downloadDiskSpaceCheck', v)}
                   />
                 </div>
+
+                <div className="sp-row">
+                  <div>
+                    <div className="sp-row-label">Multi-track failure policy</div>
+                    <div className="sp-row-desc">Behavior when an optional audio dub fails during download</div>
+                  </div>
+                  <div style={{ width: 240 }}>
+                    <CustomSelect
+                      options={dlMultiAudioPolicyOptions}
+                      value={prefs.downloadMultiAudioPolicy}
+                      onChange={(v) => updatePref('downloadMultiAudioPolicy', v as any)}
+                    />
+                  </div>
+                </div>
               </div>
-            </div>
+            ) : (
+              <div className="sp-advanced-banner">
+                <span>Connection engine, buffer tuning, and safety policies are hidden in Simple mode.</span>
+                <button type="button" onClick={() => handleSetMode('advanced')}>
+                  Switch to Advanced
+                </button>
+              </div>
+            )}
           </>
         );
 
       case 'network':
         return (
-          <div className="sp-section">
-            <div className="sp-section-title">
-              Buffer Health & Streaming Engine
-            </div>
-            <div className="sp-row">
-              <div>
-                <div className="sp-row-label">
-                  Default buffer health (HLS & DASH)
-                </div>
-                <div className="sp-row-desc">Seconds of media to buffer ahead (prevents stalls on unstable connections)</div>
+          <>
+            <div className="sp-section">
+              <div className="sp-section-title">
+                Buffer Health & Streaming Engine
               </div>
-              <SettingsSlider
-                id="pref-buffer-target"
-                value={prefs.bufferTarget}
-                min={5}
-                max={120}
-                step={5}
-                unit="s"
-                onChange={(v) => updatePref('bufferTarget', v)}
-              />
-            </div>
-            <div className="sp-row">
-              <div>
-                <div className="sp-row-label">
-                  Bandwidth cap
+              <div className="sp-row">
+                <div>
+                  <div className="sp-row-label">
+                    Default buffer health (HLS & DASH)
+                  </div>
+                  <div className="sp-row-desc">Seconds of media to buffer ahead (prevents stalls on unstable connections)</div>
                 </div>
-                <div className="sp-row-desc">0 = unlimited</div>
+                <SettingsSlider
+                  id="pref-buffer-target"
+                  value={prefs.bufferTarget}
+                  min={5}
+                  max={120}
+                  step={5}
+                  unit="s"
+                  onChange={(v) => updatePref('bufferTarget', v)}
+                />
               </div>
-              <SettingsSlider
-                id="pref-bw-cap"
-                value={prefs.bandwidthCap}
-                min={0}
-                max={100}
-                step={5}
-                formatValue={(v) => v === 0 ? 'Off' : `${v} Mbps`}
-                onChange={(v) => updatePref('bandwidthCap', v)}
-              />
+              {mode === 'advanced' && (
+                <div className="sp-row">
+                  <div>
+                    <div className="sp-row-label">
+                      Bandwidth cap <span className="sp-badge-adv">Advanced</span>
+                    </div>
+                    <div className="sp-row-desc">0 = unlimited</div>
+                  </div>
+                  <SettingsSlider
+                    id="pref-bw-cap"
+                    value={prefs.bandwidthCap}
+                    min={0}
+                    max={100}
+                    step={5}
+                    formatValue={(v) => v === 0 ? 'Off' : `${v} Mbps`}
+                    onChange={(v) => updatePref('bandwidthCap', v)}
+                  />
+                </div>
+              )}
             </div>
-          </div>
+            {mode !== 'advanced' && (
+              <div className="sp-advanced-banner">
+                <span>Bandwidth throttling controls are hidden in Simple mode.</span>
+                <button type="button" onClick={() => handleSetMode('advanced')}>
+                  Switch to Advanced
+                </button>
+              </div>
+            )}
+          </>
         );
 
       case 'interface':
@@ -1638,7 +1571,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ isOpen, onClose, i
           <div className="sp-section">
             <div className="sp-section-title">Keyboard Shortcuts</div>
             <div className="sp-shortcuts-table">
-              {SHORTCUTS.map((s) => (
+              {shortcutList.map((s) => (
                 <div key={s.label} className="sp-shortcut-row">
                   <span className="sp-shortcut-label">{s.label}</span>
                   <span className="sp-shortcut-keys">{s.keys}</span>
@@ -1686,24 +1619,12 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ isOpen, onClose, i
               </div>
               <div style={{ width: 180, flexShrink: 0 }}>
                 <CustomSelect
-                  value={localStorage.getItem('pref_scrapingHeadless') !== 'false' ? 'headless' : 'headful'}
+                  value={scrapingState.headless ? 'headless' : 'headful'}
                   options={[
                     { value: 'headless', label: 'Headless' },
                     { value: 'headful', label: 'Headful' },
                   ]}
-                  onChange={(val) => {
-                    const isHeadless = val === 'headless';
-                    localStorage.setItem('pref_scrapingHeadless', String(isHeadless));
-                    try {
-                      getElectronApi()?.ipcRenderer?.send?.('set-scraping-options', {
-                        headless: isHeadless,
-                        stealth: localStorage.getItem('pref_scrapingStealth') !== 'false',
-                        adblock: localStorage.getItem('pref_scrapingAdblock') !== 'false',
-                        timeout: Number(localStorage.getItem('pref_scrapingTimeout')) || 60,
-                      });
-                    } catch { }
-                    setForceRender(n => n + 1);
-                  }}
+                  onChange={(val) => updateScrapingSetting({ headless: val === 'headless' })}
                 />
               </div>
             </div>
@@ -1714,19 +1635,8 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ isOpen, onClose, i
               </div>
               <SettingsToggle
                 id="toggle-scraping-stealth"
-                checked={localStorage.getItem('pref_scrapingStealth') !== 'false'}
-                onChange={(val) => {
-                  localStorage.setItem('pref_scrapingStealth', String(val));
-                  try {
-                    getElectronApi()?.ipcRenderer?.send?.('set-scraping-options', {
-                      headless: localStorage.getItem('pref_scrapingHeadless') !== 'false',
-                      stealth: val,
-                      adblock: localStorage.getItem('pref_scrapingAdblock') !== 'false',
-                      timeout: Number(localStorage.getItem('pref_scrapingTimeout')) || 60,
-                    });
-                  } catch { }
-                  setForceRender(n => n + 1);
-                }}
+                checked={scrapingState.stealth}
+                onChange={(val) => updateScrapingSetting({ stealth: val })}
               />
             </div>
             <div className="sp-row">
@@ -1736,19 +1646,8 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ isOpen, onClose, i
               </div>
               <SettingsToggle
                 id="toggle-scraping-adblock"
-                checked={localStorage.getItem('pref_scrapingAdblock') !== 'false'}
-                onChange={(val) => {
-                  localStorage.setItem('pref_scrapingAdblock', String(val));
-                  try {
-                    getElectronApi()?.ipcRenderer?.send?.('set-scraping-options', {
-                      headless: localStorage.getItem('pref_scrapingHeadless') !== 'false',
-                      stealth: localStorage.getItem('pref_scrapingStealth') !== 'false',
-                      adblock: val,
-                      timeout: Number(localStorage.getItem('pref_scrapingTimeout')) || 60,
-                    });
-                  } catch { }
-                  setForceRender(n => n + 1);
-                }}
+                checked={scrapingState.adblock}
+                onChange={(val) => updateScrapingSetting({ adblock: val })}
               />
             </div>
             <div className="sp-row">
@@ -1758,7 +1657,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ isOpen, onClose, i
               </div>
               <div style={{ width: 180, flexShrink: 0 }}>
                 <CustomSelect
-                  value={String(Number(localStorage.getItem('pref_scrapingTimeout')) || 60)}
+                  value={String(scrapingState.timeout)}
                   options={[
                     { value: '30', label: '30 seconds' },
                     { value: '45', label: '45 seconds' },
@@ -1766,18 +1665,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ isOpen, onClose, i
                     { value: '90', label: '90 seconds' },
                     { value: '120', label: '120 seconds' },
                   ]}
-                  onChange={(val) => {
-                    localStorage.setItem('pref_scrapingTimeout', val);
-                    try {
-                      getElectronApi()?.ipcRenderer?.send?.('set-scraping-options', {
-                        headless: localStorage.getItem('pref_scrapingHeadless') !== 'false',
-                        stealth: localStorage.getItem('pref_scrapingStealth') !== 'false',
-                        adblock: localStorage.getItem('pref_scrapingAdblock') !== 'false',
-                        timeout: Number(val),
-                      });
-                    } catch { }
-                    setForceRender(n => n + 1);
-                  }}
+                  onChange={(val) => updateScrapingSetting({ timeout: Number(val) || 60 })}
                 />
               </div>
             </div>
@@ -1885,18 +1773,20 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ isOpen, onClose, i
                 <div className="sp-content-header">
                   <h1 className="sp-content-title">{CATEGORY_TITLES[activeCategory]}</h1>
                   <div className="sp-header-right">
-                    <div className="sp-mode-toggle">
+                    <div className="sp-mode-toggle" role="group" aria-label="Settings mode">
                       <button
                         className={mode === 'simple' ? 'on' : ''}
-                        onClick={() => setMode('simple')}
+                        onClick={() => handleSetMode('simple')}
                         type="button"
+                        aria-pressed={mode === 'simple'}
                       >
                         Simple
                       </button>
                       <button
                         className={mode === 'advanced' ? 'on' : ''}
-                        onClick={() => setMode('advanced')}
+                        onClick={() => handleSetMode('advanced')}
                         type="button"
+                        aria-pressed={mode === 'advanced'}
                       >
                         Advanced
                       </button>

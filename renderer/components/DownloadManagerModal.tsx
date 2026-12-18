@@ -1129,8 +1129,6 @@ export const DownloadManagerModal: React.FC<DownloadManagerModalProps> = ({
                               const val = opts[safeIdx - 1];
                               setDlMaxConcurrent(val);
                               localStorage.setItem("pref_maxConcurrentDownloads", String(val));
-                              const electron = getElectronApi();
-                              if (electron?.ipcRenderer?.send) electron.ipcRenderer.send('set-max-concurrent-downloads', val);
                               window.dispatchEvent(new CustomEvent('pref_changed', { detail: { key: 'maxConcurrentDownloads', value: val } }));
                             }
                           }}>
@@ -1142,8 +1140,6 @@ export const DownloadManagerModal: React.FC<DownloadManagerModalProps> = ({
                               const val = opts[safeIdx + 1];
                               setDlMaxConcurrent(val);
                               localStorage.setItem("pref_maxConcurrentDownloads", String(val));
-                              const electron = getElectronApi();
-                              if (electron?.ipcRenderer?.send) electron.ipcRenderer.send('set-max-concurrent-downloads', val);
                               window.dispatchEvent(new CustomEvent('pref_changed', { detail: { key: 'maxConcurrentDownloads', value: val } }));
                             }
                           }}>
@@ -1232,6 +1228,7 @@ export const DownloadManagerModal: React.FC<DownloadManagerModalProps> = ({
                       const v = !dlAdaptiveThreads;
                       setDlAdaptiveThreads(v);
                       localStorage.setItem("dl_adaptive_threads", String(v));
+                      localStorage.setItem("pref_downloadAdaptiveThreads", String(v));
                       window.dispatchEvent(new CustomEvent('pref_changed', { detail: { key: 'downloadAdaptiveThreads', value: v } }));
                     }}
                   >
@@ -1256,6 +1253,7 @@ export const DownloadManagerModal: React.FC<DownloadManagerModalProps> = ({
                               const val = opts[safeIdx - 1];
                               setDlMaxRetries(val);
                               localStorage.setItem("dl_max_retries", String(val));
+                              localStorage.setItem("pref_downloadMaxRetries", String(val));
                               window.dispatchEvent(new CustomEvent('pref_changed', { detail: { key: 'downloadMaxRetries', value: val } }));
                             }
                           }}>
@@ -1267,6 +1265,7 @@ export const DownloadManagerModal: React.FC<DownloadManagerModalProps> = ({
                               const val = opts[safeIdx + 1];
                               setDlMaxRetries(val);
                               localStorage.setItem("dl_max_retries", String(val));
+                              localStorage.setItem("pref_downloadMaxRetries", String(val));
                               window.dispatchEvent(new CustomEvent('pref_changed', { detail: { key: 'downloadMaxRetries', value: val } }));
                             }
                           }}>
@@ -1298,6 +1297,7 @@ export const DownloadManagerModal: React.FC<DownloadManagerModalProps> = ({
                               const val = opts[safeIdx - 1];
                               setDlMemoryBudget(val);
                               localStorage.setItem("dl_memory_budget", String(val));
+                              localStorage.setItem("pref_downloadMemoryBudget", String(val));
                               window.dispatchEvent(new CustomEvent('pref_changed', { detail: { key: 'downloadMemoryBudget', value: val } }));
                             }
                           }}>
@@ -1309,6 +1309,7 @@ export const DownloadManagerModal: React.FC<DownloadManagerModalProps> = ({
                               const val = opts[safeIdx + 1];
                               setDlMemoryBudget(val);
                               localStorage.setItem("dl_memory_budget", String(val));
+                              localStorage.setItem("pref_downloadMemoryBudget", String(val));
                               window.dispatchEvent(new CustomEvent('pref_changed', { detail: { key: 'downloadMemoryBudget', value: val } }));
                             }
                           }}>
@@ -1337,6 +1338,7 @@ export const DownloadManagerModal: React.FC<DownloadManagerModalProps> = ({
                               const val = opts[safeIdx - 1];
                               setDlWriteBuffer(val);
                               localStorage.setItem("dl_write_buffer", String(val));
+                              localStorage.setItem("pref_downloadWriteBuffer", String(val));
                               window.dispatchEvent(new CustomEvent('pref_changed', { detail: { key: 'downloadWriteBuffer', value: val } }));
                             }
                           }}>
@@ -1348,6 +1350,7 @@ export const DownloadManagerModal: React.FC<DownloadManagerModalProps> = ({
                               const val = opts[safeIdx + 1];
                               setDlWriteBuffer(val);
                               localStorage.setItem("dl_write_buffer", String(val));
+                              localStorage.setItem("pref_downloadWriteBuffer", String(val));
                               window.dispatchEvent(new CustomEvent('pref_changed', { detail: { key: 'downloadWriteBuffer', value: val } }));
                             }
                           }}>
@@ -1370,6 +1373,7 @@ export const DownloadManagerModal: React.FC<DownloadManagerModalProps> = ({
                       onClick={() => {
                         setDlSpeedSmoothing(val);
                         localStorage.setItem("dl_speed_smoothing", val);
+                        localStorage.setItem("pref_downloadSpeedSmoothing", val);
                         window.dispatchEvent(new CustomEvent('pref_changed', { detail: { key: 'downloadSpeedSmoothing', value: val } }));
                       }}
                     >
@@ -1395,6 +1399,7 @@ export const DownloadManagerModal: React.FC<DownloadManagerModalProps> = ({
                       const v = !recRemuxEnabled;
                       setRecRemuxEnabled(v);
                       localStorage.setItem("rec_remux_enabled", String(v));
+                      localStorage.setItem("pref_recRemuxEnabled", String(v));
                       window.dispatchEvent(new CustomEvent('pref_changed', { detail: { key: 'recRemuxEnabled', value: v } }));
                     }}
                   >
@@ -1414,6 +1419,7 @@ export const DownloadManagerModal: React.FC<DownloadManagerModalProps> = ({
                         onClick={() => {
                           setRecOutputFormat(val);
                           localStorage.setItem("rec_output_format", val);
+                          localStorage.setItem("pref_recOutputFormat", val);
                           window.dispatchEvent(new CustomEvent('pref_changed', { detail: { key: 'recOutputFormat', value: val } }));
                         }}
                       >
@@ -1435,6 +1441,7 @@ export const DownloadManagerModal: React.FC<DownloadManagerModalProps> = ({
                       onClick={() => {
                         setRecBitratePreset(val);
                         localStorage.setItem("rec_bitrate_preset", val);
+                        localStorage.setItem("pref_recBitratePreset", val);
                         window.dispatchEvent(new CustomEvent('pref_changed', { detail: { key: 'recBitratePreset', value: val } }));
                       }}
                     >
@@ -1460,6 +1467,7 @@ export const DownloadManagerModal: React.FC<DownloadManagerModalProps> = ({
                       const v = !dlDiskSpaceCheck;
                       setDlDiskSpaceCheck(v);
                       localStorage.setItem("dl_disk_space_check", String(v));
+                      localStorage.setItem("pref_downloadDiskSpaceCheck", String(v));
                       window.dispatchEvent(new CustomEvent('pref_changed', { detail: { key: 'downloadDiskSpaceCheck', value: v } }));
                     }}
                   >

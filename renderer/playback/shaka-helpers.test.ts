@@ -8,8 +8,19 @@ import {
   buildShakaQualityLevels,
   discoverShakaAudioTracks,
   discoverShakaTextTracks,
+  findMatchingShakaAudioTrack,
   normalizeClearKeyLicenseResponse,
+  pickHighestShakaVariant,
+  pickShakaVariantForAudio,
+  pickShakaVariantForQuality,
+  shakaVariantHasAudio,
 } from './shaka-helpers.ts';
+import {
+  detectFormat,
+  isDashLikeUrl,
+  isHlsLikeUrl,
+  matchQualityOptionByUrl,
+} from '../utils/media-url-utils.ts';
 
 test('buildShakaConfig applies buffer default upgrade, bandwidth cap, and ClearKey DRM', () => {
   const cfg = buildShakaConfig({
@@ -180,4 +191,128 @@ test('discoverShakaAudioTracks & discoverShakaTextTracks deduplicate and map bad
     },
   ]);
 });
+
+test('buildShakaConfig includes ec-3 and ac-3 in preferredAudio and picks highest audio-bearing variant', () => {
+  const cfg = buildShakaConfig({ bufferTarget: 20, bandwidthCapMbps: 0 });
+  const audioCodecs = cfg.preferredAudio.map((a: any) => a.codec);
+  assert.ok(audioCodecs.includes('mp4a'));
+  assert.ok(audioCodecs.includes('opus'));
+  assert.ok(audioCodecs.includes('ec-3'));
+  assert.ok(audioCodecs.includes('ac-3'));
+
+  assert.equal(shakaVariantHasAudio({ id: 1, height: 1080, videoCodec: 'avc1.4d401f', audioCodec: null, audioId: null }), false);
+  assert.equal(shakaVariantHasAudio({ id: 2, height: 1080, videoCodec: 'avc1.4d401f', audioCodec: 'mp4a.40.2' }), true);
+  assert.equal(shakaVariantHasAudio({ id: 3, height: 720, audioId: 9 }), true);
+
+  // Picks highest variant (1080p over 360p) when audio is present
+  const picked = pickHighestShakaVariant([
+    { id: 1, height: 360, bandwidth: 600_000, audioCodec: 'mp4a.40.2', active: true },
+    { id: 2, height: 720, bandwidth: 2_000_000, audioCodec: 'mp4a.40.2' },
+    { id: 3, height: 1080, bandwidth: 4_000_000, audioCodec: 'ec-3' },
+  ]);
+  assert.equal(picked?.id, 3);
+
+  // Prefers a lower variant WITH audio over a higher video-only variant
+  const pickedWithAudio = pickHighestShakaVariant([
+    { id: 10, height: 1080, bandwidth: 4_000_000, videoCodec: 'avc1.4d401f', audioCodec: null },
+    { id: 11, height: 720, bandwidth: 2_000_000, videoCodec: 'avc1.4d401f', audioCodec: 'mp4a.40.2' },
+  ]);
+  assert.equal(pickedWithAudio?.id, 11);
+
+  // discoverShakaAudioTracks ignores audio-less variants
+  const discovered = discoverShakaAudioTracks(
+    [{ id: 10, height: 1080, videoCodec: 'avc1.4d401f', audioCodec: '', audioId: null }],
+    'hls-audio',
+    (n) => n || ''
+  );
+  assert.equal(discovered.length, 0);
+});
+
+test('/proxy-hls-mux URLs are treated as progressive MP4/MKV rather than HLS/DASH manifests', () => {
+  const muxMp4 = 'http://127.0.0.1:18652/proxy-hls-mux?video=https%3A%2F%2Fcdn.test%2Fhls%2F1080%2Findex.m3u8&audio=https%3A%2F%2Fcdn.test%2Fhls%2Faud%2Findex.m3u8&format=mp4&rid=r1&arid=r2';
+  const muxUnencoded = 'http://127.0.0.1:18652/proxy-hls-mux?video=https://cdn.test/hls/1080/index.m3u8&audio=https://cdn.test/aud/index.m3u8&format=mp4';
+  const muxMkv = 'http://127.0.0.1:18652/proxy-hls-mux?video=https%3A%2F%2Fcdn.test%2F1080.m3u8&audio=https%3A%2F%2Fcdn.test%2Faud.m3u8&format=matroska';
+
+  assert.equal(isHlsLikeUrl(muxMp4), false);
+  assert.equal(isHlsLikeUrl(muxUnencoded), false);
+  assert.equal(isDashLikeUrl(muxMp4), false);
+  assert.equal(detectFormat(muxMp4), 'MP4');
+  assert.equal(detectFormat(muxMkv), 'MKV');
+
+  const matched = matchQualityOptionByUrl(muxMp4, [
+    { label: '1080p', value: muxMp4 },
+    { label: 'Auto', value: 'http://127.0.0.1:18652/proxy?url=https%3A%2F%2Fcdn.test%2Fmaster.m3u8' },
+  ]);
+  assert.equal(matched?.label, '1080p');
+});
+
+test('buildShakaConfig disables HLS sequenceMode and pickShakaVariantForQuality preserves active audio rendition', () => {
+  const cfg = buildShakaConfig({ bufferTarget: 15, bandwidthCapMbps: 0 });
+  assert.equal(cfg.manifest.hls.sequenceMode, false);
+
+  const tracks = [
+    { id: 1, height: 1080, bandwidth: 4_000_000, videoCodec: 'avc1.640028', audioId: 10, language: 'en', channelsCount: 2, audioCodec: 'mp4a.40.2' },
+    { id: 2, height: 1080, bandwidth: 4_000_000, videoCodec: 'avc1.640028', audioId: 11, language: 'ja', channelsCount: 2, audioCodec: 'mp4a.40.2', active: true },
+    { id: 3, height: 720, bandwidth: 2_000_000, videoCodec: 'avc1.64001f', audioId: 10, language: 'en', channelsCount: 2, audioCodec: 'mp4a.40.2' },
+    { id: 4, height: 720, bandwidth: 2_000_000, videoCodec: 'avc1.64001f', audioId: 11, language: 'ja', channelsCount: 2, audioCodec: 'mp4a.40.2' },
+    { id: 5, height: 720, bandwidth: 2_000_000, videoCodec: 'av01.0.05M.08', audioId: 11, language: 'ja', channelsCount: 2, audioCodec: 'mp4a.40.2' },
+  ];
+
+  // Even when the deduplicated 720p menu item carries id=3 (en), switching from active ja 1080p selects id=4 (ja, non-AV1).
+  const switched = pickShakaVariantForQuality(tracks, { targetId: '3', targetHeight: 720 });
+  assert.equal(switched?.id, 4);
+  assert.equal(switched?.language, 'ja');
+
+  // When switching by height only (non-native HTTP menu option while Shaka plays master), still keeps active ja rendition.
+  const byHeight = pickShakaVariantForQuality(tracks, { targetHeight: 720 });
+  assert.equal(byHeight?.id, 4);
+});
+
+test('pickShakaVariantForAudio preserves active video height and findMatchingShakaAudioTrack matches active rendition', () => {
+  const tracks = [
+    { id: 1, height: 1080, bandwidth: 4_000_000, videoCodec: 'avc1.640028', audioId: 10, language: 'ja', channelsCount: 2, audioCodec: 'mp4a.40.2', label: 'Japanese' },
+    { id: 2, height: 1080, bandwidth: 4_000_000, videoCodec: 'avc1.640028', audioId: 20, language: 'en', channelsCount: 2, audioCodec: 'mp4a.40.2', label: 'English' },
+    { id: 3, height: 720, bandwidth: 2_000_000, videoCodec: 'avc1.64001f', audioId: 10, language: 'ja', channelsCount: 2, audioCodec: 'mp4a.40.2', label: 'Japanese', active: true },
+    { id: 4, height: 720, bandwidth: 2_000_000, videoCodec: 'av01.0.05M.08', audioId: 20, language: 'en', channelsCount: 2, audioCodec: 'mp4a.40.2', label: 'English' },
+    { id: 5, height: 720, bandwidth: 2_000_000, videoCodec: 'avc1.64001f', audioId: 20, language: 'en', channelsCount: 2, audioCodec: 'mp4a.40.2', label: 'English' },
+    { id: 6, height: 720, bandwidth: 2_000_000, videoCodec: 'avc1.64001f', audioId: 30, language: 'en', channelsCount: 6, audioCodec: 'mp4a.40.2', audioRoles: ['commentary'], label: 'English Commentary' },
+    { id: 7, height: 720, bandwidth: 2_000_000, videoCodec: 'avc1.64001f', audioId: null, audioCodec: null, language: 'es' },
+  ];
+
+  // Switching ja -> en at active 720p picks 720p H.264 (id=5), not 1080p (id=2) and not AV1 (id=4).
+  const switchedEn = pickShakaVariantForAudio(tracks, { audioId: 20, language: 'en', channelsCount: 2, label: 'English' });
+  assert.equal(switchedEn?.id, 5);
+
+  // Role/channel-aware selection picks commentary variant without changing 720p height.
+  const switchedComm = pickShakaVariantForAudio(tracks, { language: 'en', role: 'commentary', channelsCount: 6 });
+  assert.equal(switchedComm?.id, 6);
+
+  // Audio-less variant or unknown language returns null.
+  assert.equal(pickShakaVariantForAudio(tracks, { language: 'es' }), null);
+  assert.equal(pickShakaVariantForAudio(tracks, { language: 'fr' }), null);
+
+  const discovered = discoverShakaAudioTracks(tracks, 'hls-audio', (n) => n || '');
+  assert.equal(findMatchingShakaAudioTrack(discovered, tracks[2])?.language, 'ja');
+  assert.equal(findMatchingShakaAudioTrack(discovered, { audioId: 30, language: 'en' })?.audioId, 30);
+  assert.equal(findMatchingShakaAudioTrack(discovered, { language: 'en', channelsCount: 2, audioRoles: [] })?.audioId, 20);
+  assert.equal(findMatchingShakaAudioTrack(discovered, { language: 'de' }), null);
+});
+
+test('pickHighestShakaVariant enforces maxBandwidthBits cap and falls back to lowest variant when all exceed cap', () => {
+  const variants = [
+    { id: 1, height: 360, bandwidth: 800_000, audioCodec: 'mp4a.40.2' },
+    { id: 2, height: 720, bandwidth: 2_500_000, audioCodec: 'mp4a.40.2' },
+    { id: 3, height: 1080, bandwidth: 6_000_000, audioCodec: 'mp4a.40.2' },
+  ];
+
+  // Uncapped picks 1080p
+  assert.equal(pickHighestShakaVariant(variants, Infinity)?.id, 3);
+  // 3 Mbps cap picks 720p (2.5 Mbps <= 3 Mbps)
+  assert.equal(pickHighestShakaVariant(variants, 3_000_000)?.id, 2);
+  // Very tight 500 Kbps cap (< all tracks) falls back gracefully to lowest-bandwidth 360p track
+  assert.equal(pickHighestShakaVariant(variants, 500_000)?.id, 1);
+});
+
+
+
 

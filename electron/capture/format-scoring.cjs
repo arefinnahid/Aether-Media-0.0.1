@@ -262,6 +262,11 @@ function createFormatScoring({
     'youtube.com',
     'youtu.be',
     'youtube-nocookie.com',
+    'instagram.com',
+    'instagr.am',
+    'facebook.com',
+    'fb.watch',
+    'fb.com',
   ];
 
   const isYtdlpSupportedSiteUrl = (url) => {
@@ -448,7 +453,7 @@ function createFormatScoring({
         .filter(
           (format) =>
             !!format?.url &&
-            format.vcodec === 'none' &&
+            (!format.vcodec || format.vcodec === 'none') &&
             format.acodec &&
             format.acodec !== 'none' &&
             (format.ext === 'm4a' || format.ext === 'mp4' || format.ext === 'webm') &&

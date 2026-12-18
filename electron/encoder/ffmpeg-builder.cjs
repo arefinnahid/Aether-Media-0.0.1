@@ -9,7 +9,7 @@ const {
   escapeFfmpegFilterPath,
 } = require('./codec-profiles.cjs');
 
-const SUBTITLE_CAPABLE_CONTAINERS = new Set(['mkv', 'mp4', 'mov', 'webm', 'ts']);
+const SUBTITLE_CAPABLE_CONTAINERS = new Set(['mkv', 'mp4', 'mov', 'webm']);
 
 /**
  * Compute effective output duration in seconds (accounting for trim window)
@@ -106,15 +106,24 @@ function validateJobAgainstProbe(job, probeResult) {
   const subMode = job.subtitle?.mode || 'discard';
   const externalSubPath = job.subtitle?.externalPath ? String(job.subtitle.externalPath).trim() : '';
 
+  if (videoCodec === 'none' && audioCodec === 'none') {
+    return 'Cannot convert with both Video and Audio disabled — enable at least one stream.';
+  }
+
   if (externalSubPath && !fs.existsSync(externalSubPath)) {
     return `External subtitle file not found: ${externalSubPath}`;
   }
 
-  if (subMode === 'burn' && videoCodec === 'copy') {
-    return 'Subtitle burn-in (hardsub) requires re-encoding video — switch Video Codec off "Copy".';
+  if (subMode === 'burn' && (videoCodec === 'copy' || videoCodec === 'none')) {
+    return videoCodec === 'none'
+      ? 'Subtitle burn-in (hardsub) requires a video stream — enable a video codec or switch Subtitle Handling to Discard.'
+      : 'Subtitle burn-in (hardsub) requires re-encoding video — switch Video Codec off "Copy".';
   }
 
-  if (subMode === 'copy' && !SUBTITLE_CAPABLE_CONTAINERS.has(container)) {
+  if (subMode === 'copy' && (videoCodec === 'none' || videoCodec === 'gif' || !SUBTITLE_CAPABLE_CONTAINERS.has(container))) {
+    if (videoCodec === 'none' || videoCodec === 'gif') {
+      return 'Softcoded subtitles require a video stream (not audio-only or GIF).';
+    }
     return `.${container.toUpperCase()} does not support softcoded subtitle tracks — use .MKV, .MP4, .MOV, or .WEBM (or Burn In).`;
   }
 
@@ -177,11 +186,19 @@ function buildFfmpegArgs(job) {
   const hasExternalSub = Boolean(externalSubPath);
   const attachSoftSub = subMode === 'copy' && container !== 'gif' && Boolean(video);
 
-  // Input 0: main media file (with pre-input seek when trimming)
-  if (trimStart > 0) {
+  // When burning subtitles while trimming, seek after `-i` so the subtitles filter
+  // evaluates timestamps aligned with the original timeline before trimming frames.
+  const deferSeekForBurn = subMode === 'burn' && Boolean(video) && video.codec !== 'copy' && trimStart > 0;
+
+  // Input 0: main media file (with pre-input seek when trimming unless burning subs)
+  if (trimStart > 0 && !deferSeekForBurn) {
     args.push('-ss', String(trimStart));
   }
   args.push('-i', job.inputPath);
+
+  if (deferSeekForBurn) {
+    args.push('-ss', String(trimStart));
+  }
 
   // Input 1: optional external subtitle file for softcode muxing (kept in sync on trim)
   if (attachSoftSub && hasExternalSub) {

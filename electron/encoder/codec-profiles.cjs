@@ -177,14 +177,18 @@ function sanitizeVideoSpec(rawVideo) {
     if (rawVideo.bitrate) {
       out.bitrate = String(rawVideo.bitrate);
     } else if (rawVideo.crf != null) {
-      out.hwQuality = Number(rawVideo.crf);
+      const q = Number(rawVideo.crf);
+      if (Number.isFinite(q)) {
+        const minQ = (profile.hwVendor === 'nvenc' || profile.hwVendor === 'qsv') ? 1 : 0;
+        out.hwQuality = Math.min(51, Math.max(minQ, Math.round(q)));
+      }
     }
     if (profile.hwVendor === 'nvenc' && rawVideo.preset) {
       const nvPresetMap = {
         ultrafast: 'p1', superfast: 'p2', veryfast: 'p3', faster: 'p4',
         fast: 'p4', medium: 'p5', slow: 'p6', slower: 'p7', veryslow: 'p7',
       };
-      out.preset = nvPresetMap[rawVideo.preset] || ( /^p[1-7]$/.test(rawVideo.preset) ? rawVideo.preset : 'p5');
+      out.preset = nvPresetMap[rawVideo.preset] || (/^p[1-7]$/.test(rawVideo.preset) ? rawVideo.preset : 'p5');
     }
   } else {
     if (profile.supportsPreset && rawVideo.preset) {
@@ -195,7 +199,8 @@ function sanitizeVideoSpec(rawVideo) {
     } else if (profile.supportsCrf && rawVideo.crf != null) {
       out.crf = Number(rawVideo.crf);
     } else if (profile.supportsQscale) {
-      out.qscale = rawVideo.qscale != null ? Number(rawVideo.qscale) : profile.defaultQscale;
+      const q = rawVideo.qscale != null ? Number(rawVideo.qscale) : profile.defaultQscale;
+      out.qscale = Number.isFinite(q) ? Math.min(31, Math.max(1, Math.round(q))) : profile.defaultQscale;
     }
     if (profile.supportsProfile) {
       const chosenProfile = rawVideo.profile || profile.defaultProfile;
@@ -210,8 +215,23 @@ function sanitizeVideoSpec(rawVideo) {
       : profile.defaultPixFmt;
     if (codec === 'dnxhd' && out.profile === 'dnxhr_hqx') {
       chosenPix = 'yuv422p10le';
+    } else if (codec === 'prores_ks' && out.profile === '4' && !rawVideo.pixFmt) {
+      chosenPix = 'yuva444p10le';
     }
     if (chosenPix) out.pixFmt = chosenPix;
+  }
+
+  // Reconcile H.264 / H.265 profiles with pixel format so FFmpeg never rejects 10-bit or 4:2:2/4:4:4
+  if (codec === 'libx264' && out.profile && out.pixFmt) {
+    if (out.pixFmt === 'yuv420p10le' && ['baseline', 'main', 'high'].includes(out.profile)) {
+      out.profile = 'high10';
+    } else if (out.pixFmt === 'yuv422p' && ['baseline', 'main', 'high', 'high10'].includes(out.profile)) {
+      out.profile = 'high422';
+    } else if (out.pixFmt === 'yuv444p' && out.profile !== 'high444') {
+      out.profile = 'high444';
+    }
+  } else if (codec === 'libx265' && out.profile === 'main' && out.pixFmt === 'yuv420p10le') {
+    out.profile = 'main10';
   }
 
   // Codec performance/quality defaults

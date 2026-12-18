@@ -19,9 +19,14 @@ import {
   detectSegmentContentType,
   discoverShakaAudioTracks,
   discoverShakaTextTracks,
+  findMatchingShakaAudioTrack,
   normalizeClearKeyLicenseResponse,
+  pickHighestShakaVariant,
+  pickShakaVariantForQuality,
+  shakaVariantHasAudio,
   type ShakaStreamFormat,
 } from "./shaka-helpers";
+import { clampBandwidthCapMbps, parseBufferTargetSeconds } from "../preferences/settings-utils";
 
 export interface InitializeShakaPlayerParams {
   format: ShakaStreamFormat;
@@ -65,6 +70,7 @@ export interface InitializeShakaPlayerParams {
   tryAutoPlay: () => void;
   unfreezeFrame: (instant?: boolean) => void;
   onFatalError: () => void;
+  onMissingAudioFallback?: (info: { targetUrl: string; selectedVariant: any }) => boolean;
   onDrmDiagnosticsUpdate?: (snapshot: DrmDiagnosticsSnapshot | null) => void;
   onDrmFatalError?: (userMessage: string) => void;
 }
@@ -211,20 +217,38 @@ function fallbackHlsCodecToLiveRemux(
   } catch (e) {
     console.warn("[SHAKA] Failed to invalidate stream route cache:", e);
   }
+  let destroyPromise: Promise<void> | null = null;
   try {
-    shakaPlayer.destroy().catch(() => { });
+    destroyPromise = shakaPlayer
+      .destroy()
+      .catch(() => { })
+      .finally(() => {
+        if (params.shakaDestroyPromiseRef.current === destroyPromise) {
+          params.shakaDestroyPromiseRef.current = null;
+        }
+      });
+    params.shakaDestroyPromiseRef.current = destroyPromise;
   } catch { }
   params.shakaRef.current = null;
   params.activeEngineRef.current = "native";
   params.isRemoteRemuxRef.current = true;
-  params.video.src = params.buildRemuxUrl({
+  const remuxSrc = params.buildRemuxUrl({
     url: targetUrl,
     vindex: 0,
     aindex: 0,
     ss: 0,
   });
-  params.setIsOnlineLoading(false);
-  params.tryAutoPlay();
+  const attachRemux = async () => {
+    if (destroyPromise) {
+      try { await destroyPromise; } catch { }
+    }
+    if (params.isCancelled() || params.activeEngineRef.current !== "native") return;
+    params.video.src = remuxSrc;
+    params.video.load();
+    params.setIsOnlineLoading(false);
+    params.tryAutoPlay();
+  };
+  void attachRemux();
 }
 
 /**
@@ -285,6 +309,7 @@ export async function initializeShakaPlayer(params: InitializeShakaPlayerParams)
   }
 
   activeEngineRef.current = "shaka";
+  params.isRemoteRemuxRef.current = false;
   shaka.polyfill.installAll();
 
   if (!shaka.Player.isBrowserSupported()) {
@@ -321,8 +346,8 @@ export async function initializeShakaPlayer(params: InitializeShakaPlayerParams)
 
   const shakaPlayer = new shaka.Player();
 
-  const rawBufferTarget = Number(localStorage.getItem("pref_bufferTarget"));
-  const prefBandwidthCapMbps = Number(localStorage.getItem("pref_bandwidthCap")) || 0;
+  const rawBufferTarget = parseBufferTargetSeconds(localStorage.getItem("pref_bufferTarget"));
+  const prefBandwidthCapMbps = clampBandwidthCapMbps(localStorage.getItem("pref_bandwidthCap"));
   const shakaConfig = buildShakaConfig({
     bufferTarget: rawBufferTarget,
     bandwidthCapMbps: prefBandwidthCapMbps,
@@ -540,6 +565,22 @@ export async function initializeShakaPlayer(params: InitializeShakaPlayerParams)
       }
 
       if (isHls && !effectiveDrmConfig && (detail?.code === 4032 || detail?.category === 4)) {
+        const handledByMux = params.onMissingAudioFallback?.({ targetUrl, selectedVariant: null });
+        if (handledByMux) {
+          try {
+            const destroyPromise = shakaPlayer
+              .destroy()
+              .catch(() => { })
+              .finally(() => {
+                if (shakaDestroyPromiseRef.current === destroyPromise) {
+                  shakaDestroyPromiseRef.current = null;
+                }
+              });
+            shakaDestroyPromiseRef.current = destroyPromise;
+          } catch { }
+          shakaRef.current = null;
+          return;
+        }
         fallbackHlsCodecToLiveRemux(
           shakaPlayer,
           targetUrl,
@@ -655,21 +696,21 @@ export async function initializeShakaPlayer(params: InitializeShakaPlayerParams)
         ) {
           if (nativeLevelOptions.length > 1) {
             setQualityOptions([
-              { label: "Auto", value: "-1", isNativeDashLevel: true, levelIndex: -1, format },
               ...nativeLevelOptions,
+              { label: "Auto", value: "-1", isNativeDashLevel: true, levelIndex: -1, format },
             ] as any);
             hasNativeMultiLevelQualityRef.current = true;
             const currentExists = nativeLevelOptions.some(
               (opt) => opt.value === selectedQualityValueRef.current
             );
             if (
-              !currentExists ||
-              selectedQualityValueRef.current === null ||
-              selectedQualityValueRef.current === "-1" ||
-              selectedQualityValueRef.current === "Default"
+              !currentExists &&
+              selectedQualityValueRef.current !== "-1"
             ) {
-              setQuality("Auto");
-              selectedQualityValueRef.current = "-1";
+              const highestOpt = nativeLevelOptions[0];
+              setQuality(highestOpt.label);
+              currentQualityLabelRef.current = highestOpt.label;
+              selectedQualityValueRef.current = highestOpt.value;
             }
           } else if (nativeLevelOptions.length === 1) {
             const singleLabel = nativeLevelOptions[0].label;
@@ -695,21 +736,151 @@ export async function initializeShakaPlayer(params: InitializeShakaPlayerParams)
 
     updateShakaQualities();
 
+    let initialChosenVariant: any = null;
     try {
+      const loadedTracks = shakaPlayer.getVariantTracks() || [];
+      if (loadedTracks.length > 0) {
+        const capBits = prefBandwidthCapMbps > 0 ? prefBandwidthCapMbps * 1_000_000 : Infinity;
+        const rawHighest = pickHighestShakaVariant(loadedTracks, capBits);
+        const activeVariant = loadedTracks.find((t: any) => t.active) || rawHighest;
+        // When multiple audio renditions exist, preserve the active/DEFAULT=YES audio track
+        // while stepping up to the target video height (or capped max when bandwidthCap is set).
+        const audioMatchedHighest =
+          rawHighest && Number(rawHighest.height || 0) > 0 && shakaVariantHasAudio(activeVariant)
+            ? pickShakaVariantForQuality(loadedTracks, {
+                targetHeight: rawHighest.height,
+                activeTrack: activeVariant,
+              })
+            : null;
+        const highestVariant =
+          audioMatchedHighest &&
+          (!Number.isFinite(capBits) ||
+            Number(audioMatchedHighest.bandwidth || audioMatchedHighest.videoBandwidth || 0) <= capBits)
+            ? audioMatchedHighest
+            : rawHighest;
+        const activeBw = Number(activeVariant?.bandwidth || activeVariant?.videoBandwidth || 0);
+        const activeExceedsCap =
+          Boolean(activeVariant) &&
+          Number.isFinite(capBits) &&
+          capBits > 0 &&
+          activeBw > capBits &&
+          Number(highestVariant?.id) !== Number(activeVariant?.id);
+        const shouldSelectHighest =
+          Boolean(highestVariant) &&
+          loadedTracks.length > 1 &&
+          (
+            !activeVariant ||
+            activeExceedsCap ||
+            Number(highestVariant.height || 0) > Number(activeVariant.height || 0) ||
+            (!shakaVariantHasAudio(activeVariant) && shakaVariantHasAudio(highestVariant))
+          );
+
+        const syncQualityLabelForVariant = (targetVariant: any) => {
+          if (!targetVariant) return;
+          const matchingLevel = buildShakaQualityLevels(loadedTracks, format).find(
+            (opt) => opt.levelIndex === targetVariant.id || (targetVariant.height > 0 && opt.height === targetVariant.height)
+          );
+          if (matchingLevel && hasNativeMultiLevelQualityRef.current) {
+            setQuality(matchingLevel.label);
+            currentQualityLabelRef.current = matchingLevel.label;
+            selectedQualityValueRef.current = matchingLevel.value;
+          }
+        };
+
+        if (shouldSelectHighest && highestVariant) {
+          shakaPlayer.configure({ abr: { enabled: false } });
+          shakaPlayer.selectVariantTrack(highestVariant, /* clearBuffer */ true);
+          syncQualityLabelForVariant(highestVariant);
+          console.log(`[SHAKA] Selected highest variant after load: ${highestVariant.height || 0}p (id=${highestVariant.id}, lang=${highestVariant.language || 'und'}${Number.isFinite(capBits) ? `, cap=${prefBandwidthCapMbps}Mbps` : ''})`);
+        } else if (
+          loadedTracks.length > 1 &&
+          hasNativeMultiLevelQualityRef.current &&
+          selectedQualityValueRef.current !== "-1" &&
+          activeVariant &&
+          highestVariant &&
+          Number(activeVariant.height || 0) >= Number(highestVariant.height || 0)
+        ) {
+          shakaPlayer.configure({ abr: { enabled: false } });
+          if (Number.isFinite(capBits)) {
+            syncQualityLabelForVariant(highestVariant);
+          }
+        }
+
+        const chosenVariant = (shouldSelectHighest ? highestVariant : activeVariant) || highestVariant;
+        initialChosenVariant = chosenVariant;
+        if (
+          isHls &&
+          !effectiveDrmConfig &&
+          chosenVariant &&
+          !shakaVariantHasAudio(chosenVariant) &&
+          !loadedTracks.some(shakaVariantHasAudio)
+        ) {
+          console.warn("[SHAKA] Loaded HLS variant has no audio track — aborting silent playback and falling back to mux");
+          autoPlayPendingRef.current = false;
+          const handled = params.onMissingAudioFallback?.({
+            targetUrl,
+            selectedVariant: chosenVariant,
+          });
+          if (handled) {
+            try {
+              const destroyPromise = shakaPlayer
+                .destroy()
+                .catch(() => { })
+                .finally(() => {
+                  if (shakaDestroyPromiseRef.current === destroyPromise) {
+                    shakaDestroyPromiseRef.current = null;
+                  }
+                });
+              shakaDestroyPromiseRef.current = destroyPromise;
+            } catch { }
+            shakaRef.current = null;
+            return;
+          }
+          // Remuxing a single video-only HLS variant cannot synthesize missing audio;
+          // destroy Shaka cleanly and delegate to onFatalError so retryNextStream can try the master manifest.
+          console.warn("[SHAKA] No mux fallback available for audio-less HLS variant — advancing retry chain");
+          try {
+            const destroyPromise = shakaPlayer
+              .destroy()
+              .catch(() => { })
+              .finally(() => {
+                if (shakaDestroyPromiseRef.current === destroyPromise) {
+                  shakaDestroyPromiseRef.current = null;
+                }
+              });
+            shakaDestroyPromiseRef.current = destroyPromise;
+          } catch { }
+          shakaRef.current = null;
+          params.isRemoteRemuxRef.current = false;
+          if (isDrmRecoveringRef) isDrmRecoveringRef.current = false;
+          onFatalError();
+          return;
+        }
+      }
+    } catch (e) {
+      console.warn("[SHAKA] Failed to inspect/select post-load variant track:", e);
+    }
+
+    try {
+      const currentTracks = shakaPlayer.getVariantTracks();
       const discoveredAudio = discoverShakaAudioTracks(
-        shakaPlayer.getVariantTracks(),
+        currentTracks,
         isHls ? "hls-audio" : "dash-audio",
         cleanTrackName
       );
       if (!preserveAudioTracksRef.current && discoveredAudio.length > 0) {
+        const activeAfterSelect = initialChosenVariant || currentTracks.find((t: any) => t.active) || null;
+        const matchedAudio = findMatchingShakaAudioTrack(discoveredAudio, activeAfterSelect) || discoveredAudio[0];
         setAvailableAudioTracks(discoveredAudio);
-        setAudioTrack(discoveredAudio[0].title);
-        setSelectedAudioTrackId(discoveredAudio[0].id);
+        setAudioTrack(matchedAudio.title);
+        setSelectedAudioTrackId(matchedAudio.id);
         console.log(
           "[SHAKA-AUDIO] Discovered",
           discoveredAudio.length,
           isHls ? "HLS audio tracks:" : "audio tracks:",
-          discoveredAudio.map((t) => t.label)
+          discoveredAudio.map((t) => t.label),
+          "active:",
+          matchedAudio.label
         );
       }
     } catch (e) {
@@ -780,6 +951,22 @@ export async function initializeShakaPlayer(params: InitializeShakaPlayerParams)
     }
 
     if (isHls && !effectiveDrmConfig && (err?.code === 4032 || err?.category === 4)) {
+      const handledByMux = params.onMissingAudioFallback?.({ targetUrl, selectedVariant: null });
+      if (handledByMux) {
+        try {
+          const destroyPromise = shakaPlayer
+            .destroy()
+            .catch(() => { })
+            .finally(() => {
+              if (shakaDestroyPromiseRef.current === destroyPromise) {
+                shakaDestroyPromiseRef.current = null;
+              }
+            });
+          shakaDestroyPromiseRef.current = destroyPromise;
+        } catch { }
+        shakaRef.current = null;
+        return;
+      }
       fallbackHlsCodecToLiveRemux(
         shakaPlayer,
         targetUrl,

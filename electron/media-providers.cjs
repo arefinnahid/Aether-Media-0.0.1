@@ -5,23 +5,103 @@
 const fs = require('fs');
 
 /**
+ * Extract a clean, human-readable yt-dlp error message from stderr/message output.
+ */
+function extractCleanYtdlpErrorMessage(
+  rawText,
+  fallbackMessage = 'Unable to load this URL. The stream may be unavailable, rate-limited, or unsupported.'
+) {
+  const lines = String(rawText || '')
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  const errorLine = lines.find((line) => /^error:/i.test(line));
+  if (!errorLine) {
+    return fallbackMessage;
+  }
+  let cleaned = errorLine.replace(/^error:\s*/i, '').trim();
+  // Clean up common yt-dlp extractor prefixes like "[Instagram] DgvcYcSuJEn: " or "[facebook] id: "
+  cleaned = cleaned.replace(/^\[[^\]]+\]\s*(?:[^\s:]+:\s*)?/, '').trim();
+  // Remove yt-dlp CLI cookie instructions appended after the actual site error message
+  const withoutCliHint = cleaned.replace(/\s*\.?\s*Use --cookies(?:-from-browser)?[\s\S]*$/i, (m) =>
+    m.trimStart().startsWith('.') ? '.' : ''
+  ).trim();
+  return withoutCliHint || cleaned || fallbackMessage;
+}
+
+/**
  * Classify yt-dlp stderr/message output so retries are targeted and never
  * hammer IP rate limits or missing browser cookie databases.
  */
 function classifyYtdlpError(rawText) {
   const text = String(rawText || '').toLowerCase();
   const isRateLimit = text.includes('http error 429') || text.includes('too many requests') || text.includes('429:');
+  const hasRateLimitHint =
+    isRateLimit ||
+    text.includes('rate-limit') ||
+    text.includes('rate limit') ||
+    text.includes('too many requests');
   const isBotCheck = text.includes('confirm you') && text.includes('not a bot');
-  const isWebpageFail = text.includes('unable to download webpage') || text.includes('page needs to be reloaded') || text.includes('failed to extract any player response');
-  const isFormatError = text.includes('requested format is not available') || text.includes('no video formats could be found');
-  const isAuthRequired =
+  const isWebpageFail =
+    text.includes('unable to download webpage') ||
+    text.includes('page needs to be reloaded') ||
+    text.includes('failed to extract any player response');
+  const isFormatError =
+    text.includes('requested format is not available') ||
+    text.includes('no video formats could be found');
+
+  const isGeoRestricted =
+    text.includes('not available in your country') ||
+    text.includes('geo-restricted') ||
+    text.includes('geoblocked');
+
+  const isAudienceOrAuthRestricted =
     !isBotCheck &&
-    (text.includes('private video') ||
-      text.includes('members-only') ||
-      text.includes('join this channel') ||
+    !hasRateLimitHint &&
+    (text.includes("this content isn't available to everyone") ||
+      text.includes("it can't be seen by certain audiences") ||
+      text.includes('age-restricted') ||
+      text.includes('age restricted') ||
       text.includes('confirm your age') ||
-      text.includes('login required') ||
-      text.includes('authentication required'));
+      text.includes('sign in to confirm your age') ||
+      text.includes('inappropriate for some users') ||
+      text.includes('may be inappropriate for some') ||
+      text.includes('you must be 18') ||
+      text.includes('private video') ||
+      text.includes('this video is private') ||
+      text.includes('this account is private') ||
+      text.includes('this post is private') ||
+      text.includes('this reel is private') ||
+      text.includes('this video may be private') ||
+      text.includes('this reel may be private') ||
+      text.includes('this group is private') ||
+      text.includes('private group') ||
+      text.includes('restricted profile') ||
+      text.includes('visible to an audience you') ||
+      text.includes('only be visible to') ||
+      text.includes('members-only') ||
+      text.includes('members only') ||
+      text.includes('join this channel') ||
+      text.includes('subscribers-only') ||
+      text.includes('subscriber-only') ||
+      text.includes('followers-only') ||
+      text.includes('friends-only') ||
+      text.includes('friends only') ||
+      text.includes('only available for registered users') ||
+      text.includes('only available to logged-in users') ||
+      text.includes('only available for logged-in users') ||
+      text.includes('you must log in to continue') ||
+      text.includes('you must be logged in') ||
+      text.includes('must be logged in to view') ||
+      text.includes('log in to view') ||
+      text.includes('password protected') ||
+      text.includes('requires authentication') ||
+      text.includes('authentication required') ||
+      text.includes('login required'));
+
+  const isRestricted = isAudienceOrAuthRestricted || isGeoRestricted;
+  const isAuthRequired = !isBotCheck && !hasRateLimitHint && isAudienceOrAuthRestricted;
+
   const isFatalUnavailable =
     text.includes('video unavailable') ||
     text.includes('has been removed') ||
@@ -38,6 +118,7 @@ function classifyYtdlpError(rawText) {
     isWebpageFail,
     isFormatError,
     isAuthRequired,
+    isRestricted,
     isFatalUnavailable,
   };
 }
@@ -133,9 +214,9 @@ function createSitePolicyHelpers({ DESKTOP_USER_AGENT, PRIMARY_FORMAT, jsRuntime
     return profiles;
   };
 
-  return { getExtractorProfiles, classifyYtdlpError };
+  return { getExtractorProfiles, classifyYtdlpError, extractCleanYtdlpErrorMessage };
 }
 
 // ── Exports ──────────────────────────────────────────────────────────────────
 
-module.exports = { createSitePolicyHelpers, classifyYtdlpError };
+module.exports = { createSitePolicyHelpers, classifyYtdlpError, extractCleanYtdlpErrorMessage };

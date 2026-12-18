@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import type shaka from "shaka-player";
 import { getElectronApi } from "../electron-bridge";
+import { getHlsMuxIdentityKey } from "../playback-helpers";
 import { mapShakaCodecName } from "../utils/player-core-utils";
 
 export interface QualityOptionItem {
@@ -141,6 +142,7 @@ export interface UseMediaProbeParams {
   setAvailableAudioTracks: React.Dispatch<React.SetStateAction<any[]>>;
   setAudioTrack: React.Dispatch<React.SetStateAction<string>>;
   setSelectedAudioTrackId: React.Dispatch<React.SetStateAction<string>>;
+  onDurationDetected?: (durationSec: number) => void;
 }
 
 export function useMediaProbe({
@@ -164,6 +166,7 @@ export function useMediaProbe({
   setAvailableAudioTracks,
   setAudioTrack,
   setSelectedAudioTrackId,
+  onDurationDetected,
 }: UseMediaProbeParams) {
   const [streamFormat, setStreamFormat] = useState<string | null>(null);
   const [streamFileSize, setStreamFileSize] = useState<number | null>(null);
@@ -176,6 +179,7 @@ export function useMediaProbe({
   const [streamBitrate, setStreamBitrate] = useState<number | null>(null);
   const [isProbing, setIsProbing] = useState(false);
   const isProbingRef = useRef(false);
+  const lastProbedMuxKeyRef = useRef<string | null>(null);
   const [shakaStats, setShakaStats] = useState<any>(null);
 
   const syncMetadataFromShaka = useCallback(() => {
@@ -227,6 +231,9 @@ export function useMediaProbe({
         if (result.fileSize) setStreamFileSize(result.fileSize);
         if (result.fps) setStreamFps(result.fps);
         if (result.bitrate) setStreamBitrate(result.bitrate);
+        if (Number.isFinite(Number(result.duration)) && Number(result.duration) > 0) {
+          onDurationDetected?.(Number(result.duration));
+        }
 
         if (result.resolution) {
           const hasNativeMultiLevelOptions = hasNativeMultiLevelQualityRef.current;
@@ -297,6 +304,12 @@ export function useMediaProbe({
       if (isRemoteRemuxRef.current) {
         return;
       }
+
+      const muxKey = getHlsMuxIdentityKey(videoSrc);
+      if (muxKey && muxKey === lastProbedMuxKeyRef.current) {
+        return;
+      }
+      lastProbedMuxKeyRef.current = muxKey;
 
       setStreamFormat(null);
       setStreamFileSize(null);

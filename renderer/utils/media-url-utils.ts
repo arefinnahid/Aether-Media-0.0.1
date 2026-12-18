@@ -104,38 +104,48 @@ export const isDrivePlaybackLike = (rawUrl: string) => {
   }
 };
 
+const isMuxedProxyPathname = (pathname: string) => {
+  const lower = String(pathname || "").toLowerCase();
+  return (
+    lower === "/proxy-hls-mux" ||
+    lower === "/api/proxy-hls-mux" ||
+    lower === "/proxy-remux" ||
+    lower === "/api/proxy-remux"
+  );
+};
+
 export const isHlsLikeUrl = (rawUrl: string) => {
   const value = String(rawUrl || "").toLowerCase();
   if (!value) return false;
-  if (/\.m3u8(?:$|\?|#)/i.test(value)) return true;
-  if (value.includes("mpegurl")) return true;
-  if (value.includes("media=hls") || value.includes("/hls/")) return true;
-  if (/\/local-media\?path=.*\.m3u8/i.test(value)) return true;
-
   try {
     const parsed = new URL(rawUrl, typeof window !== "undefined" ? window.location.origin : "http://127.0.0.1");
+    if (isMuxedProxyPathname(parsed.pathname)) return false;
     if ((parsed.pathname.startsWith('/proxy') || parsed.pathname.startsWith('/api/proxy')) && parsed.searchParams.has('url')) {
       const target = decodeURIComponent(parsed.searchParams.get('url')!).toLowerCase();
       return /\.m3u8(?:$|\?|#)/i.test(target) || target.includes('mpegurl') || target.includes('media=hls') || target.includes('/hls/');
     }
   } catch { }
+  if (/\.m3u8(?:$|\?|#)/i.test(value)) return true;
+  if (value.includes("mpegurl")) return true;
+  if (value.includes("media=hls") || value.includes("/hls/")) return true;
+  if (/\/local-media\?path=.*\.m3u8/i.test(value)) return true;
   return false;
 };
 
 export const isDashLikeUrl = (rawUrl: string) => {
   const value = String(rawUrl || "").toLowerCase();
   if (!value) return false;
-  if (/\.mpd(?:$|\?|#)/i.test(value)) return true;
-  if (isHlsLikeUrl(rawUrl)) return false;
-  if (/[?&](?:format|manifest|type)=dash\b|\/dash\//i.test(value)) return true;
-
   try {
     const parsed = new URL(rawUrl, typeof window !== "undefined" ? window.location.origin : "http://127.0.0.1");
+    if (isMuxedProxyPathname(parsed.pathname)) return false;
     if ((parsed.pathname.startsWith('/proxy') || parsed.pathname.startsWith('/api/proxy')) && parsed.searchParams.has('url')) {
       const target = decodeURIComponent(parsed.searchParams.get('url')!).toLowerCase();
       return /\.mpd(?:$|\?|#)/i.test(target) || /[?&](?:format|manifest|type)=dash\b|\/dash\//i.test(target);
     }
   } catch { }
+  if (/\.mpd(?:$|\?|#)/i.test(value)) return true;
+  if (isHlsLikeUrl(rawUrl)) return false;
+  if (/[?&](?:format|manifest|type)=dash\b|\/dash\//i.test(value)) return true;
   return false;
 };
 
@@ -243,6 +253,13 @@ export const detectFormat = (url: string, label?: string, itemFormat?: string) =
     return rawFmt.split(/[ /]/)[0].trim();
   }
 
+  try {
+    const parsed = new URL(String(url || ""), typeof window !== "undefined" ? window.location.origin : "http://127.0.0.1");
+    if (parsed.pathname.toLowerCase() === "/proxy-hls-mux" || parsed.pathname.toLowerCase() === "/api/proxy-hls-mux") {
+      return String(parsed.searchParams.get("format") || "mp4").toLowerCase() === "matroska" ? "MKV" : "MP4";
+    }
+  } catch { }
+
   if (isHlsLikeUrl(url)) return 'HLS';
   if (isDashLikeUrl(url)) return 'DASH';
 
@@ -284,6 +301,9 @@ export const unwrapProxyTargetUrl = (rawUrl: string) => {
   if (!s) return "";
   try {
     const u = new URL(s, typeof window !== "undefined" ? window.location.origin : "http://127.0.0.1");
+    if (u.pathname === '/proxy-hls-mux' && u.searchParams.has('video')) {
+      return decodeURIComponent(u.searchParams.get('video') || '').trim();
+    }
     if ((u.pathname.startsWith('/proxy') || u.pathname.startsWith('/api/proxy')) && u.searchParams.has('url')) {
       return decodeURIComponent(u.searchParams.get('url') || '').trim();
     }

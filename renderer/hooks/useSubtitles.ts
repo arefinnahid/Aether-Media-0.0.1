@@ -8,6 +8,7 @@ import {
   normalizeAssContent,
   determineAssUpdateAction,
   buildJassubFontConfig,
+  isHlsMuxStreamUrl,
 } from "../playback-helpers";
 import {
   sanitizeCueHtml,
@@ -25,6 +26,7 @@ import {
   resolveDetectedFontsToAvailableFonts,
   extractAssFontNames,
 } from "../subtitles/ass-fonts";
+import { normalizeSubtitleRenderQuality } from "../preferences/settings-utils";
 
 export interface UseSubtitlesParams {
   videoRef: RefObject<HTMLVideoElement | null>;
@@ -37,6 +39,7 @@ export interface UseSubtitlesParams {
   currentLocalFilePathRef: MutableRefObject<string>;
   isRemoteRemuxRef: MutableRefObject<boolean>;
   remoteRemuxSeekOffsetRef: MutableRefObject<number>;
+  hlsMuxSeekOffsetRef?: MutableRefObject<number>;
   defaultExtractedSubtitleUrlRef: MutableRefObject<string | null>;
   mediaProxyOrigin: string | null;
   setMediaProxyOrigin: (origin: string | null) => void;
@@ -54,6 +57,7 @@ export function useSubtitles({
   currentLocalFilePathRef,
   isRemoteRemuxRef,
   remoteRemuxSeekOffsetRef,
+  hlsMuxSeekOffsetRef,
   defaultExtractedSubtitleUrlRef,
   mediaProxyOrigin,
   setMediaProxyOrigin,
@@ -62,11 +66,34 @@ export function useSubtitles({
   const [subtitles, setSubtitles] = useState<SubtitleCue[]>([]);
   const [subtitleDelay, setSubtitleDelay] = useState(() => {
     // Initialize from persisted subtitle sync offset preference (stored in ms, used in seconds)
-    const raw = Number(localStorage.getItem("pref_subtitleSyncOffset"));
-    return isNaN(raw) ? 0 : raw / 1000;
+    try {
+      const raw = Number(localStorage.getItem("pref_subtitleSyncOffset"));
+      return Number.isFinite(raw) ? raw / 1000 : 0;
+    } catch {
+      return 0;
+    }
   });
   const subtitleDelayRef = useRef(subtitleDelay);
   subtitleDelayRef.current = subtitleDelay;
+
+  const [subtitleRenderQuality, setSubtitleRenderQuality] = useState<number>(() => {
+    try {
+      return normalizeSubtitleRenderQuality(localStorage.getItem("pref_subtitleRenderQuality"));
+    } catch {
+      return 1.0;
+    }
+  });
+
+  useEffect(() => {
+    const onPrefChanged = (e: Event) => {
+      const { key, value } = (e as CustomEvent)?.detail || {};
+      if (key === "subtitleRenderQuality") {
+        setSubtitleRenderQuality(normalizeSubtitleRenderQuality(value));
+      }
+    };
+    window.addEventListener("pref_changed", onPrefChanged);
+    return () => window.removeEventListener("pref_changed", onPrefChanged);
+  }, []);
 
   const [embeddedSubtitleText, setEmbeddedSubtitleText] = useState<string>("");
   const nativeTextTrackFallbackRef = useRef(false);
@@ -74,6 +101,7 @@ export function useSubtitles({
   const [assMode, setAssMode] = useState(false);
   const assInstanceRef = useRef<JASSUB | null>(null);
   const assRenderedContentRef = useRef<string | null>(null);
+  const assRenderedQualityRef = useRef<number | null>(null);
   const assWorkerBlobUrlRef = useRef<string | null>(null);
   const assOpChainRef = useRef<Promise<void>>(Promise.resolve());
   const assGenerationRef = useRef(0);
@@ -116,9 +144,10 @@ export function useSubtitles({
   useEffect(() => {
     const inst = assInstanceRef.current;
     if (!inst) return;
-    inst.timeOffset = isRemoteRemuxRef.current
-      ? -remoteRemuxSeekOffsetRef.current + subtitleDelay
-      : subtitleDelay;
+    const pipeOffset = isRemoteRemuxRef.current
+      ? remoteRemuxSeekOffsetRef.current
+      : (isHlsMuxStreamUrl(videoSrc) ? (hlsMuxSeekOffsetRef?.current || 0) : 0);
+    inst.timeOffset = -pipeOffset + subtitleDelay;
     const video = videoRef.current;
     if (video && video.paused && video.videoWidth > 0 && video.videoHeight > 0) {
       inst
@@ -133,7 +162,7 @@ export function useSubtitles({
         )
         .catch(() => { });
     }
-  }, [subtitleDelay, isRemoteRemuxRef, remoteRemuxSeekOffsetRef, videoRef]);
+  }, [subtitleDelay, videoSrc, isRemoteRemuxRef, remoteRemuxSeekOffsetRef, hlsMuxSeekOffsetRef, videoRef]);
 
   const finalSubtitleText = useMemo(() => {
     if (caption !== "Off" && activeCue) return activeCue.text;
@@ -172,6 +201,7 @@ export function useSubtitles({
     const instance = assInstanceRef.current;
     assInstanceRef.current = null;
     assRenderedContentRef.current = null;
+    assRenderedQualityRef.current = null;
     if (instance) {
       try {
         await instance.destroy().catch(() => { });
@@ -684,11 +714,16 @@ export function useSubtitles({
       if (cancelled || myGeneration !== assGenerationRef.current) return;
 
       const normalizedText = normalizeAssContent(assSubtitleContent);
-      const action = determineAssUpdateAction(
-        assRenderedContentRef.current,
-        normalizedText,
-        !!assInstanceRef.current
-      );
+      const qualityChanged =
+        assRenderedQualityRef.current !== null &&
+        assRenderedQualityRef.current !== subtitleRenderQuality;
+      const action = qualityChanged
+        ? "recreate"
+        : determineAssUpdateAction(
+            assRenderedContentRef.current,
+            normalizedText,
+            !!assInstanceRef.current
+          );
 
       if (action === "noop") return;
 
@@ -830,8 +865,7 @@ export function useSubtitles({
           return;
         }
 
-        const rawQuality = Number(localStorage.getItem("pref_subtitleRenderQuality"));
-        const prescaleFactor = !isNaN(rawQuality) && rawQuality > 0 ? rawQuality : 1.0;
+        const prescaleFactor = subtitleRenderQuality;
         const initialTimeOffset = isRemoteRemuxRef.current
           ? -remoteRemuxSeekOffsetRef.current + subtitleDelayRef.current
           : subtitleDelayRef.current;
@@ -866,6 +900,7 @@ export function useSubtitles({
 
         assInstanceRef.current = createdInstance;
         assRenderedContentRef.current = normalizedText;
+        assRenderedQualityRef.current = prescaleFactor;
         assWorkerBlobUrlRef.current = localWorkerBlobUrl;
         createdInstance.timeOffset = initialTimeOffset;
         await createdInstance.resize(true).catch(() => { });
@@ -904,6 +939,7 @@ export function useSubtitles({
   }, [
     assMode,
     assSubtitleContent,
+    subtitleRenderQuality,
     mediaProxyOrigin,
     enqueueAssOp,
     createJassubWorkerUrl,
