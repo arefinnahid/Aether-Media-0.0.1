@@ -18,7 +18,7 @@
     "build:pw": "npm run build:ass && cross-env AETHER_PW=1 vite build && npm run build:adblock",
     "preview": "vite preview --host 0.0.0.0 --port 3000",
     "lint": "tsc --noEmit",
-    "test": "node --test electron/security.test.cjs && node --experimental-strip-types --test renderer/playback-helpers.test.ts",
+    "test": "node --test electron/security.test.cjs electron/restricted-media.test.cjs && node --experimental-strip-types --test renderer/playback-helpers.test.ts",
     "app": "npm run build && electron electron/aether-electron-main.cjs",
     "app:lite": "npm run app",
     "app:pw": "npm run build:pw && electron electron/aether-electron-main.cjs",
