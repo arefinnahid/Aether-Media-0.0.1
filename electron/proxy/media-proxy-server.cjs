@@ -9,6 +9,14 @@ const { spawn } = require('child_process');
 const {
   stripHeaderCaseInsensitive,
   stripUnsafeResponseHeaders,
+  normalizeMimeType,
+  isPlaylistMimeType,
+  isBinaryMediaMimeType,
+  isGenericBinaryMimeType,
+  bufferHasBinaryControlBytes,
+  isLikelyHlsManifestBuffer,
+  isLikelyDashManifestBuffer,
+  isLikelyPlaylistTextBuffer,
   getMediaContentType,
   rewriteM3u8ForProxy,
   rewriteHlsManifest,
@@ -23,6 +31,7 @@ const {
   handleSubtitleRemuxProcess,
 } = require('../media-proxy-helpers.cjs');
 const { isStubOrErrorUrl } = require('../media-scoring-pipeline.cjs');
+const { isChromiumCertificateError, isNodeCertificateError } = require('../tls-policy.cjs');
 
 /**
  * Create the local HTTP media/proxy server controller handling `/proxy`, `/local-media`,
@@ -53,12 +62,27 @@ function createMediaProxyServerController(deps) {
     rewriteM3u8ForLocalServer,
     parseSingleEntryMediaPlaylist,
     parseSingleEntryRemotePlaylist,
+    tlsPolicy = null,
+    onCertificateRejected = null,
     onServerStarted,
   } = deps;
 
   let mediaProxyServer = null;
   let mediaProxyBaseUrl = null;
   let mediaServerOrigin = null;
+
+  const notifyCertRejected = (targetUrl, errorReason) => {
+    if (typeof onCertificateRejected === 'function') {
+      try {
+        Promise.resolve(
+          onCertificateRejected({
+            url: String(targetUrl || ''),
+            error: String(errorReason || 'ERR_CERT_AUTHORITY_INVALID'),
+          })
+        ).catch(() => { });
+      } catch { }
+    }
+  };
 
   const getHeaderCaseInsensitive = (headers, key) => {
     if (!headers || !key) return undefined;
@@ -130,13 +154,14 @@ function createMediaProxyServerController(deps) {
 
   const prepareElectronFetchRequest = (targetUrl, options = {}) => {
     const requestHeaders = { ...(options?.headers || {}) };
+    const isIptv = Boolean(options?._isIptv);
 
     let fetchReferrer = getHeaderCaseInsensitive(requestHeaders, 'referer');
-    if (!fetchReferrer) {
+    if (!fetchReferrer && !isIptv) {
       fetchReferrer = `https://${targetUrl.hostname}/`;
     }
 
-    const refererOrigin = (() => { try { return new URL(fetchReferrer).origin; } catch { return ''; } })();
+    const refererOrigin = (() => { try { return fetchReferrer ? new URL(fetchReferrer).origin : ''; } catch { return ''; } })();
     const targetOrigin = targetUrl.origin || (targetUrl.protocol + '//' + targetUrl.host);
     const isCrossOriginReferer = !!(refererOrigin && targetOrigin && refererOrigin !== targetOrigin);
 
@@ -161,15 +186,394 @@ function createMediaProxyServerController(deps) {
     stripHeaderCaseInsensitive(requestHeaders, 'cookie');
 
     if (!getHeaderCaseInsensitive(requestHeaders, 'user-agent')) {
-      requestHeaders['user-agent'] = DESKTOP_USER_AGENT;
+      requestHeaders['user-agent'] = isIptv ? 'VLC/3.0.21 LibVLC/3.0.21' : DESKTOP_USER_AGENT;
     }
 
     return {
       requestHeaders,
-      fetchReferrer: isCrossOriginReferer ? null : fetchReferrer,
+      fetchReferrer: isCrossOriginReferer ? null : (fetchReferrer || null),
       isCrossOriginReferer,
     };
   };
+
+  async function sendElectronFetchResponse({
+    response,
+    targetUrl,
+    options,
+    res,
+    statusCode,
+    incomingMethod = 'GET',
+    disconnectState = { disconnected: false },
+    onClientDisconnect = () => { },
+  }) {
+    const responseHeaders = {};
+    response.headers.forEach((value, key) => {
+      responseHeaders[key] = value;
+    });
+    console.log(`[PROXY][RES] Status: ${statusCode}`);
+    console.log(`  Content-Type: ${responseHeaders['content-type']}`);
+    console.log(`  Content-Length: ${responseHeaders['content-length']}`);
+    if (responseHeaders['content-range']) console.log(`  Content-Range: ${responseHeaders['content-range']}`);
+    stripUnsafeResponseHeaders(responseHeaders);
+    stripHeaderCaseInsensitive(responseHeaders, 'content-encoding');
+    stripHeaderCaseInsensitive(responseHeaders, 'transfer-encoding');
+    stripHeaderCaseInsensitive(responseHeaders, 'connection');
+    stripHeaderCaseInsensitive(responseHeaders, 'content-disposition');
+    responseHeaders['access-control-allow-origin'] = '*';
+    responseHeaders['accept-ranges'] = 'bytes';
+    const isImmutableSegment = /\.(ts|m4s|aac|html?)(\?|$)/i.test(String(targetUrl.pathname || '')) && !/\.(mp4|webm|mkv|mov)/.test(String(targetUrl.pathname || ''));
+    const isProgressiveMediaFile = /\.(mp4|webm|mkv|mov|m4a)(\?|$)/i.test(String(targetUrl.pathname || ''));
+    if (isImmutableSegment) {
+      responseHeaders['cache-control'] = 'public, max-age=7200, immutable';
+    } else if (isProgressiveMediaFile) {
+      responseHeaders['cache-control'] = 'no-store';
+    } else {
+      responseHeaders['cache-control'] = 'no-cache, no-store, max-age=0, no-transform';
+    }
+
+    const electronTargetPath = String(targetUrl.pathname || '').toLowerCase();
+    const isLicenseRequest = !!options?._isLicenseRequest;
+    const isSegmentRequest = !isLicenseRequest && !!(options?._requestId || options?._storedHeaders);
+    const isSegmentByExtension = !isLicenseRequest && /\.(ts|m4s|m4f|m4v|m4a|aac|mp4|cmfv|cmfa)(\?|$)/i.test(electronTargetPath);
+
+    const rawUpstreamContentType = String(responseHeaders['content-type'] || '').trim();
+    const normalizedUpstreamMime = normalizeMimeType(rawUpstreamContentType);
+    const isUpstreamBinaryMedia = isBinaryMediaMimeType(rawUpstreamContentType);
+    const isUpstreamGenericBinary = isGenericBinaryMimeType(rawUpstreamContentType);
+    const isUpstreamExplicitPlaylist = isPlaylistMimeType(rawUpstreamContentType);
+
+    if (isLicenseRequest) {
+      responseHeaders['content-type'] = responseHeaders['content-type'] || 'application/octet-stream';
+      responseHeaders['cache-control'] = 'no-store';
+      responseHeaders['access-control-allow-methods'] = 'GET, HEAD, POST, OPTIONS';
+      responseHeaders['access-control-allow-headers'] = '*';
+    } else if (isUpstreamBinaryMedia) {
+      // Never overwrite an explicit binary media Content-Type (e.g., video/MP2T) based on URL extension like .m3u8
+      responseHeaders['content-type'] = normalizedUpstreamMime;
+    } else if (/\.m3u8(?:\?|$)/.test(electronTargetPath)) {
+      if (statusCode === 206 && !isUpstreamExplicitPlaylist) {
+        responseHeaders['content-type'] = '__SNIFF__';
+      } else if (isUpstreamGenericBinary && !isUpstreamExplicitPlaylist) {
+        responseHeaders['content-type'] = '__SNIFF_OR_M3U8__';
+      } else {
+        responseHeaders['content-type'] = 'application/vnd.apple.mpegurl';
+      }
+    } else if (/\.mpd(?:\?|$)/.test(electronTargetPath)) {
+      if (statusCode === 206 && !isUpstreamExplicitPlaylist) {
+        responseHeaders['content-type'] = '__SNIFF__';
+      } else if (isUpstreamGenericBinary && !isUpstreamExplicitPlaylist) {
+        responseHeaders['content-type'] = '__SNIFF_OR_MPD__';
+      } else {
+        responseHeaders['content-type'] = 'application/dash+xml';
+      }
+    } else if (/\.vtt(?:\?|$)/.test(electronTargetPath)) {
+      responseHeaders['content-type'] = 'text/vtt';
+    } else if (isSegmentRequest || isSegmentByExtension) {
+      responseHeaders['content-type'] = '__SNIFF__';
+    } else {
+      if (normalizedUpstreamMime.includes('iso.segment') || isUpstreamGenericBinary) {
+        responseHeaders['content-type'] = '__SNIFF__';
+      } else {
+        responseHeaders['content-type'] = responseHeaders['content-type'] || 'video/mp4';
+      }
+    }
+    responseHeaders['access-control-expose-headers'] = 'Content-Length, Content-Range, Accept-Ranges, Content-Type, ETag';
+
+    const resolvedHeaderCt = String(responseHeaders['content-type'] || '');
+    if (
+      !isLicenseRequest &&
+      !resolvedHeaderCt.startsWith('__SNIFF') &&
+      resolvedHeaderCt.includes('text/html')
+    ) {
+      if (isSegmentRequest) {
+        console.log(`[PROXY][CHROMIUM] Overriding text/html to video/mp2t for segment: ${targetUrl.toString().substring(0, 120)}`);
+        responseHeaders['content-type'] = 'video/mp2t';
+      } else {
+        console.warn(`[PROXY][CHROMIUM] Rejected text/html response from upstream: ${targetUrl.toString()}`);
+        if (!res.headersSent) {
+          res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' });
+          res.end('Forbidden: Upstream returned HTML instead of media');
+        }
+        await response.body?.cancel?.().catch(() => { });
+        res.removeListener('close', onClientDisconnect);
+        return;
+      }
+    }
+
+    if (statusCode === 206 && responseHeaders['content-range']) {
+      const contentRange = responseHeaders['content-range'];
+      const rangeMatch = /bytes\s+(\d+)-(\d+)\/(\d+)/.exec(contentRange);
+      if (rangeMatch) {
+        const start = parseInt(rangeMatch[1], 10);
+        const end = parseInt(rangeMatch[2], 10);
+        responseHeaders['content-length'] = end - start + 1;
+      }
+    }
+
+    const outgoingStatusCode = incomingMethod === 'HEAD' && statusCode === 206 ? 200 : statusCode;
+
+    if (incomingMethod === 'HEAD') {
+      if (responseHeaders['content-type'] === '__SNIFF__') {
+        responseHeaders['content-type'] = isUpstreamBinaryMedia
+          ? normalizedUpstreamMime
+          : (isUpstreamGenericBinary && !isSegmentByExtension)
+            ? 'application/octet-stream'
+            : getExtensionMimeFallback(electronTargetPath);
+      } else if (responseHeaders['content-type'] === '__SNIFF_OR_M3U8__' || responseHeaders['content-type'] === '__SNIFF_OR_MPD__') {
+        responseHeaders['content-type'] = 'application/octet-stream';
+      }
+      res.writeHead(outgoingStatusCode, responseHeaders);
+      await response.body?.cancel?.().catch(() => { });
+      res.removeListener('close', onClientDisconnect);
+      res.end();
+      return;
+    }
+
+    res.on('finish', () => res.removeListener('close', onClientDisconnect));
+
+    if (!response.body) {
+      if (responseHeaders['content-type'] === '__SNIFF__') {
+        responseHeaders['content-type'] = isUpstreamBinaryMedia
+          ? normalizedUpstreamMime
+          : getExtensionMimeFallback(electronTargetPath);
+      } else if (responseHeaders['content-type'] === '__SNIFF_OR_M3U8__') {
+        responseHeaders['content-type'] = 'application/vnd.apple.mpegurl';
+      } else if (responseHeaders['content-type'] === '__SNIFF_OR_MPD__') {
+        responseHeaders['content-type'] = 'application/dash+xml';
+      }
+      res.writeHead(outgoingStatusCode, responseHeaders);
+      res.end();
+      return;
+    }
+
+    const nodeStream = Readable.fromWeb(response.body);
+
+    if (responseHeaders['content-type'] === '__SNIFF__') {
+      let headersSent = false;
+
+      nodeStream.on('data', (chunk) => {
+        if (!headersSent) {
+          const sniffed = sniffMediaType(chunk);
+          const finalType =
+            sniffed ||
+            (isUpstreamBinaryMedia ? normalizedUpstreamMime : '') ||
+            getExtensionMimeFallback(electronTargetPath);
+          responseHeaders['content-type'] = finalType;
+          console.log(`[PROXY][RES][CHROMIUM] Status: ${statusCode}`);
+          console.log(`  Content-Type: ${finalType} (sniffed from ${chunk.length} bytes)`);
+          console.log(`  Content-Length: ${responseHeaders['content-length']}`);
+          if (!res.headersSent) {
+            res.writeHead(outgoingStatusCode, responseHeaders);
+          }
+          headersSent = true;
+        }
+        if (!res.writableEnded && !res.destroyed) {
+          const ok = res.write(chunk);
+          if (!ok) nodeStream.pause();
+        }
+      });
+
+      res.on('drain', () => {
+        nodeStream.resume();
+      });
+
+      nodeStream.on('end', () => {
+        if (!headersSent) {
+          responseHeaders['content-type'] = isUpstreamBinaryMedia
+            ? normalizedUpstreamMime
+            : 'video/mp2t';
+          if (!res.headersSent) {
+            res.writeHead(outgoingStatusCode, responseHeaders);
+          }
+        }
+        if (!res.writableEnded && !res.destroyed) {
+          res.end();
+        }
+      });
+
+      nodeStream.on('error', (error) => {
+        if (!disconnectState.disconnected) {
+          console.error('Proxy upstream response stream error:', error);
+        }
+        if (!res.writableEnded) {
+          try { res.destroy(error); } catch { }
+        }
+      });
+      return;
+    }
+
+    const isM3u8Candidate =
+      !isUpstreamBinaryMedia &&
+      (
+        responseHeaders['content-type'] === '__SNIFF_OR_M3U8__' ||
+        isUpstreamExplicitPlaylist ||
+        (statusCode !== 206 && /\.m3u8(?:\?|$)/i.test(electronTargetPath))
+      );
+
+    if (isM3u8Candidate) {
+      const initialChunks = [];
+      let initialBytes = 0;
+      let streamMode = null; // 'binary-passthrough' | 'manifest-buffer'
+      let drainAttached = false;
+
+      const switchToBinaryPassthrough = (initialBuf) => {
+        streamMode = 'binary-passthrough';
+        const sniffed = sniffMediaType(initialBuf);
+        const passthroughType =
+          sniffed ||
+          (isUpstreamBinaryMedia ? normalizedUpstreamMime : '') ||
+          (isUpstreamGenericBinary || isUpstreamExplicitPlaylist ? 'video/mp2t' : rawUpstreamContentType) ||
+          'video/mp2t';
+        responseHeaders['content-type'] = passthroughType;
+        console.log(`[PROXY][RES][CHROMIUM] Status: ${statusCode} (disguised binary passthrough)`);
+        console.log(`  Content-Type: ${passthroughType} (sniffed from ${initialBuf.length} bytes)`);
+        console.log(`  Content-Length: ${responseHeaders['content-length']}`);
+        if (!res.headersSent) {
+          res.writeHead(outgoingStatusCode, responseHeaders);
+        }
+        if (!drainAttached) {
+          drainAttached = true;
+          res.on('drain', () => nodeStream.resume());
+        }
+        if (initialBuf.length > 0 && !res.writableEnded && !res.destroyed) {
+          const ok = res.write(initialBuf);
+          if (!ok) nodeStream.pause();
+        }
+      };
+
+      nodeStream.on('data', (chunk) => {
+        const bufChunk = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        if (streamMode === 'binary-passthrough') {
+          if (!res.writableEnded && !res.destroyed) {
+            const ok = res.write(bufChunk);
+            if (!ok) nodeStream.pause();
+          }
+          return;
+        }
+
+        initialChunks.push(bufChunk);
+        initialBytes += bufChunk.length;
+
+        if (streamMode === null) {
+          const sample = initialChunks.length === 1 ? initialChunks[0] : Buffer.concat(initialChunks);
+          if (!isLikelyHlsManifestBuffer(sample) && (sniffMediaType(sample) || bufferHasBinaryControlBytes(sample))) {
+            initialChunks.length = 0;
+            switchToBinaryPassthrough(sample);
+          } else if (isLikelyHlsManifestBuffer(sample) || initialBytes >= 2048) {
+            if (!isLikelyHlsManifestBuffer(sample) && (bufferHasBinaryControlBytes(sample) || sniffMediaType(sample))) {
+              initialChunks.length = 0;
+              switchToBinaryPassthrough(sample);
+            } else {
+              streamMode = 'manifest-buffer';
+            }
+          }
+        }
+      });
+
+      nodeStream.on('error', (error) => {
+        if (!disconnectState.disconnected) {
+          console.error('Proxy upstream manifest stream error:', error);
+        }
+        if (!res.writableEnded) {
+          try { res.destroy(error); } catch { }
+        }
+      });
+
+      nodeStream.on('end', () => {
+        if (disconnectState.disconnected || res.destroyed || res.writableEnded) return;
+        if (streamMode === 'binary-passthrough') {
+          res.end();
+          return;
+        }
+
+        const rawBuf = Buffer.concat(initialChunks);
+        const definitelyBinary = Boolean(sniffMediaType(rawBuf)) || bufferHasBinaryControlBytes(rawBuf);
+        if (!definitelyBinary && isLikelyPlaylistTextBuffer(rawBuf, rawUpstreamContentType || electronTargetPath)) {
+          const rawText = rawBuf.toString('utf8');
+          const rid = options?._requestId || null;
+          const rewritten = rewriteM3u8ForProxy(rawText, targetUrl.toString(), mediaProxyBaseUrl, rid);
+          const buf = Buffer.from(rewritten, 'utf8');
+          responseHeaders['content-type'] = 'application/vnd.apple.mpegurl';
+          responseHeaders['content-length'] = buf.length;
+          console.log(`[PROXY][RES][CHROMIUM] Status: ${statusCode} (m3u8 rewritten, ${buf.length} bytes)`);
+          console.log(`  Content-Type: ${responseHeaders['content-type']}`);
+          if (!res.headersSent) {
+            res.writeHead(outgoingStatusCode, responseHeaders);
+          }
+          res.end(buf);
+          return;
+        }
+
+        const fallbackCt =
+          sniffMediaType(rawBuf) ||
+          (isUpstreamBinaryMedia ? normalizedUpstreamMime : '') ||
+          (isUpstreamGenericBinary ? 'video/mp2t' : rawUpstreamContentType) ||
+          'application/octet-stream';
+        responseHeaders['content-type'] = fallbackCt;
+        responseHeaders['content-length'] = rawBuf.length;
+        console.log(`[PROXY][RES][CHROMIUM] Status: ${statusCode} (non-playlist passthrough, ${rawBuf.length} bytes)`);
+        console.log(`  Content-Type: ${responseHeaders['content-type']}`);
+        if (!res.headersSent) {
+          res.writeHead(outgoingStatusCode, responseHeaders);
+        }
+        res.end(rawBuf);
+      });
+      return;
+    }
+
+    if (responseHeaders['content-type'] === '__SNIFF_OR_MPD__') {
+      let headersSent = false;
+      nodeStream.on('data', (chunk) => {
+        const bufChunk = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        if (!headersSent) {
+          const finalType = isLikelyDashManifestBuffer(bufChunk)
+            ? 'application/dash+xml'
+            : (sniffMediaType(bufChunk) || getExtensionMimeFallback(electronTargetPath));
+          responseHeaders['content-type'] = finalType;
+          if (!res.headersSent) {
+            res.writeHead(outgoingStatusCode, responseHeaders);
+          }
+          headersSent = true;
+        }
+        if (!res.writableEnded && !res.destroyed) {
+          const ok = res.write(bufChunk);
+          if (!ok) nodeStream.pause();
+        }
+      });
+      res.on('drain', () => nodeStream.resume());
+      nodeStream.on('end', () => {
+        if (!headersSent && !res.headersSent) {
+          responseHeaders['content-type'] = 'application/dash+xml';
+          res.writeHead(outgoingStatusCode, responseHeaders);
+        }
+        if (!res.writableEnded && !res.destroyed) res.end();
+      });
+      nodeStream.on('error', (error) => {
+        if (!disconnectState.disconnected) {
+          console.error('Proxy upstream response stream error:', error);
+        }
+        if (!res.writableEnded) {
+          try { res.destroy(error); } catch { }
+        }
+      });
+      return;
+    }
+
+    console.log(`[PROXY][RES][CHROMIUM] Status: ${statusCode}`);
+    console.log(`  Content-Type: ${responseHeaders['content-type']}`);
+    console.log(`  Content-Length: ${responseHeaders['content-length']}`);
+    res.writeHead(outgoingStatusCode, responseHeaders);
+
+    nodeStream.on('error', (error) => {
+      if (!disconnectState.disconnected) {
+        console.error('Proxy upstream response stream error:', error);
+      }
+      if (!res.writableEnded) {
+        try { res.destroy(error); } catch { }
+      }
+    });
+    nodeStream.pipe(res);
+  }
 
   async function streamFromElectronFetch(targetUrl, options, res, redirectCount = 0, fileId = null, retryCount = 0) {
     const targetHost = String(targetUrl.hostname || '').toLowerCase();
@@ -204,6 +608,11 @@ function createMediaProxyServerController(deps) {
       return;
     }
 
+    if (tlsPolicy?.isHostAllowed?.(targetUrl.toString())) {
+      streamFromUpstream(targetUrl, options, res, redirectCount, fileId, retryCount);
+      return;
+    }
+
     if (incomingMethod === 'HEAD' && !requestHeaders.Range) {
       requestHeaders.Range = 'bytes=0-0';
     }
@@ -216,14 +625,14 @@ function createMediaProxyServerController(deps) {
     const abortController = new AbortController();
     const timeoutHandle = setTimeout(() => abortController.abort(new Error('Proxy upstream timeout')), upstreamTimeoutMs);
 
-    let isClientDisconnected = false;
+    const disconnectState = { disconnected: false };
     const onClientDisconnect = () => {
-      isClientDisconnected = true;
+      disconnectState.disconnected = true;
       console.log(`[PROXY] Client disconnected (seek). Aborting upstream fetch: ${targetUrl.toString()}`);
       abortController.abort();
     };
     res.on('close', onClientDisconnect);
-    const fetchRedirectMode = (isDirectBinaryTarget || options?._forceElectronFetch) ? 'follow' : 'manual';
+    const fetchRedirectMode = (isDirectBinaryTarget || isManifestLikeTarget || incomingMethod === 'HEAD' || options?._forceElectronFetch) ? 'follow' : 'manual';
 
     try {
       await syncCookiesToElectronSession(
@@ -231,11 +640,12 @@ function createMediaProxyServerController(deps) {
         getHeaderCaseInsensitive(options?.headers, 'cookie') || ''
       );
 
+      const useCookies = !options?._isIptv || Boolean(originalCookie);
       const fetchOpts = {
         method: requestMethod,
         headers: requestHeaders,
-        credentials: 'include',
-        useSessionCookies: true,
+        credentials: useCookies ? 'include' : 'omit',
+        useSessionCookies: useCookies,
         redirect: fetchRedirectMode,
         signal: abortController.signal,
         bypassCustomProtocolHandlers: true,
@@ -340,215 +750,36 @@ function createMediaProxyServerController(deps) {
         console.log(`Proxy upstream request succeeded after ${retryCount + 1} attempts for ${targetUrl.toString()}`);
       }
 
-      const responseHeaders = {};
-      response.headers.forEach((value, key) => {
-        responseHeaders[key] = value;
+      return await sendElectronFetchResponse({
+        response,
+        targetUrl,
+        options,
+        res,
+        statusCode,
+        incomingMethod,
+        disconnectState,
+        onClientDisconnect,
       });
-      console.log(`[PROXY][RES] Status: ${statusCode}`);
-      console.log(`  Content-Type: ${responseHeaders['content-type']}`);
-      console.log(`  Content-Length: ${responseHeaders['content-length']}`);
-      if (responseHeaders['content-range']) console.log(`  Content-Range: ${responseHeaders['content-range']}`);
-      stripUnsafeResponseHeaders(responseHeaders);
-      stripHeaderCaseInsensitive(responseHeaders, 'content-encoding');
-      stripHeaderCaseInsensitive(responseHeaders, 'transfer-encoding');
-      stripHeaderCaseInsensitive(responseHeaders, 'connection');
-      stripHeaderCaseInsensitive(responseHeaders, 'content-disposition');
-      responseHeaders['access-control-allow-origin'] = '*';
-      responseHeaders['accept-ranges'] = 'bytes';
-      const isImmutableSegment = /\.(ts|m4s|aac|html?)(\?|$)/i.test(String(targetUrl.pathname || '')) && !/\.(mp4|webm|mkv|mov)/.test(String(targetUrl.pathname || ''));
-      const isProgressiveMediaFile = /\.(mp4|webm|mkv|mov|m4a)(\?|$)/i.test(String(targetUrl.pathname || ''));
-      if (isImmutableSegment) {
-        responseHeaders['cache-control'] = 'public, max-age=7200, immutable';
-      } else if (isProgressiveMediaFile) {
-        responseHeaders['cache-control'] = 'no-store';
-      } else {
-        responseHeaders['cache-control'] = 'no-cache, no-store, max-age=0, no-transform';
-      }
-
-      const electronTargetPath = String(targetUrl.pathname || '').toLowerCase();
-      const isLicenseRequest = !!options?._isLicenseRequest;
-      const isSegmentRequest = !isLicenseRequest && !!(options?._requestId || options?._storedHeaders);
-      const isSegmentByExtension = !isLicenseRequest && /\.(ts|m4s|m4f|m4v|m4a|aac|mp4|cmfv|cmfa)(\?|$)/i.test(electronTargetPath);
-
-      if (isLicenseRequest) {
-        responseHeaders['content-type'] = responseHeaders['content-type'] || 'application/octet-stream';
-        responseHeaders['cache-control'] = 'no-store';
-        responseHeaders['access-control-allow-methods'] = 'GET, HEAD, POST, OPTIONS';
-        responseHeaders['access-control-allow-headers'] = '*';
-      } else if (/\.m3u8(?:\?|$)/.test(electronTargetPath)) {
-        responseHeaders['content-type'] = 'application/vnd.apple.mpegurl';
-      } else if (/\.mpd(?:\?|$)/.test(electronTargetPath)) {
-        responseHeaders['content-type'] = 'application/dash+xml';
-      } else if (/\.vtt(?:\?|$)/.test(electronTargetPath)) {
-        responseHeaders['content-type'] = 'text/vtt';
-      } else if (isSegmentRequest || isSegmentByExtension) {
-        responseHeaders['content-type'] = '__SNIFF__';
-      } else {
-        const upstreamCt = (responseHeaders['content-type'] || '').toLowerCase();
-        if (upstreamCt.includes('iso.segment') || upstreamCt.includes('octet-stream')) {
-          responseHeaders['content-type'] = '__SNIFF__';
-        } else {
-          responseHeaders['content-type'] = responseHeaders['content-type'] || 'video/mp4';
-        }
-      }
-      responseHeaders['access-control-expose-headers'] = 'Content-Length, Content-Range, Accept-Ranges, Content-Type, ETag';
-
-      if (!isLicenseRequest && responseHeaders['content-type'] !== '__SNIFF__' && responseHeaders['content-type'].includes('text/html')) {
-        if (isSegmentRequest) {
-          console.log(`[PROXY][CHROMIUM] Overriding text/html to video/mp2t for segment: ${targetUrl.toString().substring(0, 120)}`);
-          responseHeaders['content-type'] = 'video/mp2t';
-        } else {
-          console.warn(`[PROXY][CHROMIUM] Rejected text/html response from upstream: ${targetUrl.toString()}`);
-          if (!res.headersSent) {
-            res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' });
-            res.end('Forbidden: Upstream returned HTML instead of media');
-          }
-          await response.body?.cancel?.().catch(() => { });
-          return;
-        }
-      }
-
-      if (statusCode === 206 && responseHeaders['content-range']) {
-        const contentRange = responseHeaders['content-range'];
-        const rangeMatch = /bytes\s+(\d+)-(\d+)\/(\d+)/.exec(contentRange);
-        if (rangeMatch) {
-          const start = parseInt(rangeMatch[1], 10);
-          const end = parseInt(rangeMatch[2], 10);
-          responseHeaders['content-length'] = end - start + 1;
-        }
-      }
-
-      const outgoingStatusCode = incomingMethod === 'HEAD' && statusCode === 206 ? 200 : statusCode;
-
-      if (incomingMethod === 'HEAD') {
-        if (responseHeaders['content-type'] === '__SNIFF__') {
-          responseHeaders['content-type'] = getExtensionMimeFallback(electronTargetPath);
-        }
-        res.writeHead(outgoingStatusCode, responseHeaders);
-        await response.body?.cancel?.().catch(() => { });
-        res.removeListener('close', onClientDisconnect);
-        res.end();
-        return;
-      }
-
-      res.on('finish', () => res.removeListener('close', onClientDisconnect));
-
-      if (!response.body) {
-        if (responseHeaders['content-type'] === '__SNIFF__') {
-          responseHeaders['content-type'] = getExtensionMimeFallback(electronTargetPath);
-        }
-        res.writeHead(outgoingStatusCode, responseHeaders);
-        res.end();
-        return;
-      }
-
-      const nodeStream = Readable.fromWeb(response.body);
-
-      if (responseHeaders['content-type'] === '__SNIFF__') {
-        let headersSent = false;
-
-        nodeStream.on('data', (chunk) => {
-          if (!headersSent) {
-            const sniffed = sniffMediaType(chunk);
-            const finalType = sniffed || getExtensionMimeFallback(electronTargetPath);
-            responseHeaders['content-type'] = finalType;
-            console.log(`[PROXY][RES][CHROMIUM] Status: ${statusCode}`);
-            console.log(`  Content-Type: ${finalType} (sniffed from ${chunk.length} bytes)`);
-            console.log(`  Content-Length: ${responseHeaders['content-length']}`);
-            if (!res.headersSent) {
-              res.writeHead(outgoingStatusCode, responseHeaders);
-            }
-            headersSent = true;
-          }
-          if (!res.writableEnded && !res.destroyed) {
-            const ok = res.write(chunk);
-            if (!ok) nodeStream.pause();
-          }
-        });
-
-        res.on('drain', () => {
-          nodeStream.resume();
-        });
-
-        nodeStream.on('end', () => {
-          if (!headersSent) {
-            responseHeaders['content-type'] = 'video/mp2t';
-            if (!res.headersSent) {
-              res.writeHead(outgoingStatusCode, responseHeaders);
-            }
-          }
-          if (!res.writableEnded && !res.destroyed) {
-            res.end();
-          }
-        });
-
-        nodeStream.on('error', (error) => {
-          if (!isClientDisconnected) {
-            console.error('Proxy upstream response stream error:', error);
-          }
-          if (!res.writableEnded) {
-            try { res.destroy(error); } catch { }
-          }
-        });
-      } else {
-        const responseContentType = String(responseHeaders['content-type'] || '').toLowerCase();
-        const isM3u8Response = /\.m3u8(?:\?|$)/i.test(String(targetUrl.pathname || ''))
-          || responseContentType.includes('mpegurl');
-        if (isM3u8Response) {
-          const chunks = [];
-          nodeStream.on('data', (chunk) => chunks.push(chunk));
-          nodeStream.on('error', (error) => {
-            if (!isClientDisconnected) {
-              console.error('Proxy upstream manifest stream error:', error);
-            }
-            if (!res.writableEnded) {
-              try { res.destroy(error); } catch { }
-            }
-          });
-          nodeStream.on('end', () => {
-            const rawText = Buffer.concat(chunks).toString('utf8');
-            const rid = options?._requestId || null;
-            const rewritten = rewriteM3u8ForProxy(rawText, targetUrl.toString(), mediaProxyBaseUrl, rid);
-            const buf = Buffer.from(rewritten, 'utf8');
-            responseHeaders['content-length'] = buf.length;
-            console.log(`[PROXY][RES][CHROMIUM] Status: ${statusCode} (m3u8 rewritten, ${buf.length} bytes)`);
-            console.log(`  Content-Type: ${responseHeaders['content-type']}`);
-            if (!res.headersSent) {
-              res.writeHead(outgoingStatusCode, responseHeaders);
-            }
-            res.end(buf);
-          });
-        } else {
-          console.log(`[PROXY][RES][CHROMIUM] Status: ${statusCode}`);
-          console.log(`  Content-Type: ${responseHeaders['content-type']}`);
-          console.log(`  Content-Length: ${responseHeaders['content-length']}`);
-          res.writeHead(outgoingStatusCode, responseHeaders);
-
-          nodeStream.on('error', (error) => {
-            if (!isClientDisconnected) {
-              console.error('Proxy upstream response stream error:', error);
-            }
-            if (!res.writableEnded) {
-              try { res.destroy(error); } catch { }
-            }
-          });
-          nodeStream.pipe(res);
-        }
-      }
-      return;
     } catch (error) {
       clearTimeout(timeoutHandle);
 
-      if (isClientDisconnected || res.destroyed) {
+      if (disconnectState.disconnected || res.destroyed) {
         return;
       }
 
       const errorCode = String(error?.code || (error?.name === 'AbortError' ? 'ETIMEDOUT' : ''));
       const errorMessage = String(error?.message || '');
-      const isSocketReset = errorCode === 'ECONNRESET' || /socket hang up|econnreset/i.test(errorMessage);
-      const isTimeout = errorCode === 'ETIMEDOUT' || error?.name === 'AbortError' || /timed out/i.test(errorMessage);
+      const isCertError = isChromiumCertificateError(errorMessage);
+      const isSocketReset =
+        errorCode === 'ECONNRESET' ||
+        /socket hang up|econnreset|ERR_CONNECTION_RESET|ERR_CONNECTION_CLOSED|ERR_HTTP2_PROTOCOL_ERROR|ERR_NETWORK_CHANGED|ERR_EMPTY_RESPONSE/i.test(errorMessage);
+      const isTimeout =
+        errorCode === 'ETIMEDOUT' ||
+        error?.name === 'AbortError' ||
+        /timed out|ERR_TIMED_OUT|ERR_CONNECTION_TIMED_OUT/i.test(errorMessage);
       const isChromiumValidationFailure = /ERR_BLOCKED_BY_CLIENT|ERR_FAILED|ERR_INVALID_ARGUMENT|invalid referrer|invalid referrer policy/i.test(errorMessage);
       const canRetry =
+        !isCertError &&
         retryCount < MAX_RETRIES &&
         redirectCount < 6 &&
         !res.headersSent &&
@@ -560,9 +791,31 @@ function createMediaProxyServerController(deps) {
 
       console.error('Proxy upstream error:', error);
 
-      const isUrlValidationError = /ERR_INVALID_ARGUMENT/i.test(errorMessage);
+      if (isCertError) {
+        if (tlsPolicy?.isHostAllowed?.(targetUrl.toString())) {
+          console.warn(`[PROXY] Chromium cert error on opted-in host — falling back to Node upstream for ${targetUrl.hostname}`);
+          res.removeListener('close', onClientDisconnect);
+          streamFromUpstream(targetUrl, options, res, redirectCount, fileId, retryCount);
+          return;
+        }
+        notifyCertRejected(targetUrl.toString(), errorMessage);
+        if (!res.headersSent) {
+          res.writeHead(502, {
+            'Content-Type': 'text/plain; charset=utf-8',
+            'Access-Control-Allow-Origin': '*',
+            'Cache-Control': 'no-store',
+          });
+        }
+        if (!res.writableEnded) {
+          res.removeListener('close', onClientDisconnect);
+          res.end('Untrusted HTTPS certificate');
+        }
+        return;
+      }
+
+      const isUrlValidationError = /ERR_INVALID_ARGUMENT|Redirect was cancelled/i.test(errorMessage);
       if (isUrlValidationError && !res.headersSent && !res.writableEnded) {
-        console.warn(`[PROXY] Chromium ERR_INVALID_ARGUMENT – falling back to Node upstream for ${targetUrl.toString()}`);
+        console.warn(`[PROXY] Chromium ${errorMessage} – falling back to Node upstream for ${targetUrl.toString()}`);
         res.removeListener('close', onClientDisconnect);
         streamFromUpstream(targetUrl, options, res, redirectCount, fileId, retryCount);
         return;
@@ -584,6 +837,7 @@ function createMediaProxyServerController(deps) {
         const delayMs = isSocketReset ? 50 : BASE_DELAY * (retryCount + 1);
         console.warn(`Retrying upstream request (${retryCount + 1}/${MAX_RETRIES}) in ${delayMs}ms for ${targetUrl.toString()}`);
         setTimeout(() => {
+          if (disconnectState.disconnected || res.destroyed || res.writableEnded) return;
           res.removeListener('close', onClientDisconnect);
           streamFromElectronFetch(targetUrl, options, res, redirectCount, fileId, retryCount + 1);
         }, delayMs);
@@ -754,6 +1008,8 @@ function createMediaProxyServerController(deps) {
             isScriptGate
           );
 
+          const explicitIncomingReferer = getHeaderCaseInsensitive(options?.headers, 'referer');
+          const shouldAttachRedirectReferer = !options?._isIptv || Boolean(explicitIncomingReferer);
           const nextReferer = (isSameOriginRedirect || isTrustedMediaReferer)
             ? redirectSourceStr
             : `${redirectSourceOrigin}/`;
@@ -764,17 +1020,17 @@ function createMediaProxyServerController(deps) {
           let nextOptions;
           if (isScriptGate && (headerRange || deferredRange)) {
             const rangeToDefer = headerRange || deferredRange;
-            const strippedHeaders = Object.assign({}, options && options.headers, { referer: nextReferer });
+            const strippedHeaders = Object.assign({}, options && options.headers, shouldAttachRedirectReferer ? { referer: nextReferer } : {});
             delete strippedHeaders['range'];
             delete strippedHeaders['Range'];
             nextOptions = Object.assign({}, options, { headers: strippedHeaders, _deferredRange: rangeToDefer });
-            console.log('[PROXY] Script auth-gate – deferring Range "' + rangeToDefer + '", Referer -> ' + nextReferer);
+            console.log('[PROXY] Script auth-gate – deferring Range "' + rangeToDefer + '", Referer -> ' + (shouldAttachRedirectReferer ? nextReferer : '(omitted)'));
           } else if (!isScriptGate && deferredRange) {
-            const restoredHeaders = Object.assign({}, options && options.headers, { range: deferredRange, referer: nextReferer });
+            const restoredHeaders = Object.assign({}, options && options.headers, { range: deferredRange }, shouldAttachRedirectReferer ? { referer: nextReferer } : {});
             nextOptions = Object.assign({}, options, { headers: restoredHeaders, _deferredRange: null });
-            console.log('[PROXY] Restoring deferred Range "' + deferredRange + '" for binary hop, Referer -> ' + nextReferer);
+            console.log('[PROXY] Restoring deferred Range "' + deferredRange + '" for binary hop');
           } else {
-            const updatedHeaders = Object.assign({}, options && options.headers, { referer: nextReferer });
+            const updatedHeaders = Object.assign({}, options && options.headers, shouldAttachRedirectReferer ? { referer: nextReferer } : {});
             nextOptions = Object.assign({}, options, { headers: updatedHeaders });
           }
 
@@ -919,7 +1175,13 @@ function createMediaProxyServerController(deps) {
           responseHeaders['cache-control'] = 'no-cache, no-store, max-age=0, no-transform';
         }
 
-        let proxyContentType = upstreamRes.headers?.['content-type'];
+        const rawUpstreamCt = String(upstreamRes.headers?.['content-type'] || '').trim();
+        const normalizedUpstreamMime = normalizeMimeType(rawUpstreamCt);
+        const isUpstreamBinaryMedia = isBinaryMediaMimeType(rawUpstreamCt);
+        const isUpstreamGenericBinary = isGenericBinaryMimeType(rawUpstreamCt);
+        const isUpstreamExplicitPlaylist = isPlaylistMimeType(rawUpstreamCt);
+
+        let proxyContentType = rawUpstreamCt;
         const targetPath = String(targetUrl.pathname || '').toLowerCase();
         const isSegmentRequest = !isLicenseRequest && !!(options?._requestId || options?._storedHeaders);
         const isSegmentByExtension = !isLicenseRequest && /\.(ts|m4s|m4f|m4v|m4a|aac|mp4|cmfv|cmfa)(\?|$)/i.test(targetPath);
@@ -929,10 +1191,20 @@ function createMediaProxyServerController(deps) {
           responseHeaders['cache-control'] = 'no-store';
           responseHeaders['access-control-allow-methods'] = 'GET, HEAD, POST, OPTIONS';
           responseHeaders['access-control-allow-headers'] = '*';
+        } else if (isUpstreamBinaryMedia) {
+          proxyContentType = normalizedUpstreamMime;
         } else if (/\.m3u8(?:\?|$)/.test(targetPath)) {
-          proxyContentType = 'application/vnd.apple.mpegurl';
+          if ((statusCode === 206 && !isUpstreamExplicitPlaylist) || (isUpstreamGenericBinary && !isUpstreamExplicitPlaylist)) {
+            proxyContentType = incomingMethod === 'HEAD' ? 'application/octet-stream' : '__SNIFF__';
+          } else {
+            proxyContentType = 'application/vnd.apple.mpegurl';
+          }
         } else if (/\.mpd(?:\?|$)/.test(targetPath)) {
-          proxyContentType = 'application/dash+xml';
+          if ((statusCode === 206 && !isUpstreamExplicitPlaylist) || (isUpstreamGenericBinary && !isUpstreamExplicitPlaylist)) {
+            proxyContentType = incomingMethod === 'HEAD' ? 'application/octet-stream' : '__SNIFF__';
+          } else {
+            proxyContentType = 'application/dash+xml';
+          }
         } else if (isSegmentRequest || isSegmentByExtension) {
           proxyContentType = '__SNIFF__';
         } else if (!proxyContentType || /iso\.segment|octet-stream/i.test(proxyContentType)) {
@@ -958,7 +1230,17 @@ function createMediaProxyServerController(deps) {
 
           const writeHeadersWithSniffedType = (chunk) => {
             const sniffed = sniffMediaType(chunk);
-            const finalType = sniffed || getExtensionMimeFallback(targetPath);
+            const playlistFallback =
+              !sniffed && /\.m3u8(?:\?|$)/.test(targetPath) && isLikelyHlsManifestBuffer(chunk)
+                ? 'application/vnd.apple.mpegurl'
+                : !sniffed && /\.mpd(?:\?|$)/.test(targetPath) && isLikelyDashManifestBuffer(chunk)
+                  ? 'application/dash+xml'
+                  : '';
+            const finalType =
+              sniffed ||
+              (isUpstreamBinaryMedia ? normalizedUpstreamMime : '') ||
+              playlistFallback ||
+              getExtensionMimeFallback(targetPath);
             responseHeaders['content-type'] = finalType;
             console.log(`[PROXY][RES][NODE] Status: ${statusCode}`);
             console.log(`  Content-Type: ${finalType} (sniffed from ${chunk.length} bytes)`);
@@ -971,9 +1253,15 @@ function createMediaProxyServerController(deps) {
           };
 
           if (incomingMethod === 'HEAD') {
-            let ct = upstreamRes.headers?.['content-type'] || '';
-            if (/iso\.segment|octet-stream/i.test(ct) || proxyContentType === '__SNIFF__') {
-              ct = getExtensionMimeFallback(targetPath);
+            let ct = rawUpstreamCt;
+            if (isUpstreamBinaryMedia) {
+              ct = normalizedUpstreamMime;
+            } else if (/iso\.segment|octet-stream/i.test(ct) || proxyContentType === '__SNIFF__') {
+              ct = isUpstreamExplicitPlaylist
+                ? 'application/vnd.apple.mpegurl'
+                : (isUpstreamGenericBinary && !isSegmentByExtension)
+                  ? 'application/octet-stream'
+                  : getExtensionMimeFallback(targetPath);
             }
             responseHeaders['content-type'] = ct || getExtensionMimeFallback(targetPath);
             console.log(`[PROXY][RES][NODE] Status: ${statusCode}`);
@@ -1070,9 +1358,16 @@ function createMediaProxyServerController(deps) {
 
       const errorCode = String(error?.code || '');
       const errorMessage = String(error?.message || '');
-      const isSocketReset = errorCode === 'ECONNRESET' || /socket hang up/i.test(errorMessage);
-      const isTimeout = errorCode === 'ETIMEDOUT' || /timed out/i.test(errorMessage);
+      const isCertError = isNodeCertificateError(error);
+      const isSocketReset =
+        ['ECONNRESET', 'ECONNABORTED', 'EPIPE', 'ERR_STREAM_PREMATURE_CLOSE'].includes(errorCode) ||
+        /socket hang up|econnreset|premature close/i.test(errorMessage);
+      const isTimeout =
+        errorCode === 'ETIMEDOUT' ||
+        errorCode === 'EAI_AGAIN' ||
+        /timed out/i.test(errorMessage);
       const canRetry =
+        !isCertError &&
         retryCount < MAX_RETRIES &&
         redirectCount < 6 &&
         !res.headersSent &&
@@ -1084,18 +1379,23 @@ function createMediaProxyServerController(deps) {
 
       console.error('Proxy upstream error:', error);
 
+      if (isCertError && !tlsPolicy?.isHostAllowed?.(targetUrl.toString())) {
+        notifyCertRejected(targetUrl.toString(), errorCode || errorMessage);
+      }
+
       if (canRetry) {
         const msSinceDisconnect = clientDisconnectedAt ? Date.now() - clientDisconnectedAt : 999;
         const delayMs = isSocketReset
           ? (msSinceDisconnect < 200 ? 300 : (retryCount === 0 ? 0 : 50))
           : BASE_DELAY * (retryCount + 1);
         const retryOptions = isSocketReset
-          ? { ...options, agent: false }
+          ? { ...options, agent: getProxyAgentForUrl(targetUrl) }
           : options;
         if (delayMs > 0) {
           console.warn(`Retrying upstream request (${retryCount + 1}/${MAX_RETRIES}) in ${delayMs}ms for ${targetUrl.toString()}`);
         }
         setTimeout(() => {
+          if (isClientDisconnected || res.destroyed || res.writableEnded) return;
           res.removeListener('close', onClientDisconnect);
           streamFromUpstream(targetUrl, retryOptions, res, redirectCount, fileId, retryCount + 1);
         }, delayMs);
@@ -2002,22 +2302,30 @@ function createMediaProxyServerController(deps) {
         delete requestHeaders['x-aether-license'];
         const drmMode = reqUrl.searchParams.get('drm') || requestHeaders['x-aether-drm-mode'] || 'preserve';
         delete requestHeaders['x-aether-drm-mode'];
+        const uaLower = String(requestHeaders['user-agent'] || '').toLowerCase();
+        const isNativePlayerUa = /^(?:vlc|libvlc|lavf|mpv|kodi|exoplayer|dalvik|ffmpeg)\b/i.test(uaLower);
+        const isIptvProfile = Boolean(requestHeaders['x-aether-iptv']) || (isNativePlayerUa && !requestHeaders.cookie && !forceElectronFetch);
+        delete requestHeaders['x-aether-iptv'];
 
         if (req.headers.range && !isLicenseRequest) {
           requestHeaders.range = req.headers.range;
         }
 
         if (isGenericManifestOrMedia) {
-          if (!requestHeaders['user-agent']) requestHeaders['user-agent'] = DESKTOP_USER_AGENT;
+          if (!requestHeaders['user-agent']) requestHeaders['user-agent'] = isIptvProfile ? 'VLC/3.0.21 LibVLC/3.0.21' : DESKTOP_USER_AGENT;
           if (!requestHeaders['accept-language']) requestHeaders['accept-language'] = 'en-US,en;q=0.9';
           if (!requestHeaders.accept) {
-            requestHeaders.accept = isDirectBinaryMediaTarget
-              ? 'video/webm,video/ogg,video/mp4,application/octet-stream;q=0.9,*/*;q=0.5'
-              : 'application/dash+xml,application/vnd.apple.mpegurl,application/x-mpegurl,text/plain,*/*;q=0.8';
+            requestHeaders.accept = isIptvProfile
+              ? '*/*'
+              : isDirectBinaryMediaTarget
+                ? 'video/webm,video/ogg,video/mp4,application/octet-stream;q=0.9,*/*;q=0.5'
+                : 'application/dash+xml,application/vnd.apple.mpegurl,application/x-mpegurl,text/plain,*/*;q=0.8';
           }
           requestHeaders['accept-encoding'] = 'identity';
-          if (!requestHeaders['cache-control']) requestHeaders['cache-control'] = 'no-cache, no-store, max-age=0, no-transform';
-          if (!requestHeaders.pragma) requestHeaders.pragma = 'no-cache';
+          if (!isIptvProfile) {
+            if (!requestHeaders['cache-control']) requestHeaders['cache-control'] = 'no-cache, no-store, max-age=0, no-transform';
+            if (!requestHeaders.pragma) requestHeaders.pragma = 'no-cache';
+          }
         } else if (isLicenseRequest) {
           if (!requestHeaders['user-agent']) requestHeaders['user-agent'] = DESKTOP_USER_AGENT;
           requestHeaders['accept-encoding'] = 'identity';
@@ -2032,6 +2340,7 @@ function createMediaProxyServerController(deps) {
             _storedHeaders: storedHeaders || null,
             _forceElectronFetch: forceElectronFetch,
             _isLicenseRequest: isLicenseRequest,
+            _isIptv: isIptvProfile,
           };
           if (isLicenseRequest) {
             if (forceElectronFetch) {
@@ -2045,7 +2354,7 @@ function createMediaProxyServerController(deps) {
             if (isDisguisedSegment || forceElectronFetch) {
               if (forceElectronFetch) console.log(`[PROXY] Routing forced request through Electron fetch: ${targetUrl.toString().substring(0, 100)}`);
               streamFromElectronFetch(targetUrl, forwardOptions, res);
-            } else if (isDirectBinaryMediaTarget || (requestId && storedHeaders && !isManifestTarget)) {
+            } else if (isIptvProfile || isDirectBinaryMediaTarget || (requestId && storedHeaders && !isManifestTarget)) {
               streamFromUpstream(targetUrl, forwardOptions, res);
             } else {
               streamFromElectronFetch(targetUrl, forwardOptions, res);
@@ -2055,9 +2364,11 @@ function createMediaProxyServerController(deps) {
           streamFromUpstream(targetUrl, forwardOptions, res);
         };
 
+        const incomingMethodUpper = String(req.method || 'GET').toUpperCase();
         const isSegmentOrInitAsset = /\/(?:seg(?:ment)?[-_]?\d+|init[-_]|chunk[-_]|frag[-_])|\.(?:m4s|ts|aac|jpg|png|vtt)(?:$|\?)/i.test(lowerTargetPath);
         const shouldRewriteManifest =
-          !isLicenseRequest && (
+          !isLicenseRequest &&
+          incomingMethodUpper !== 'HEAD' && (
             lowerTargetPath.endsWith('.mpd') ||
             lowerTargetPath.endsWith('.m3u8') ||
             (lowerTargetPath.includes('/manifest') && (lowerTargetPath.includes('.mpd') || lowerTargetPath.includes('.m3u8'))) ||
@@ -2065,30 +2376,227 @@ function createMediaProxyServerController(deps) {
           );
 
         if (shouldRewriteManifest) {
-          const fetchAndRewriteManifest = async (manifestUrl, redirectCount = 0, requestOverride = null) => {
+          const fetchManifestViaNode = async (manifestUrl, headersOverride = null) => {
+            const nodeHeaders = { ...(headersOverride || requestHeaders || {}) };
+            delete nodeHeaders['host'];
+            delete nodeHeaders['Host'];
+            delete nodeHeaders['x-aether-iptv'];
+            delete nodeHeaders['x-aether-force-electron-fetch'];
+            delete nodeHeaders['x-aether-license'];
+            delete nodeHeaders['x-aether-drm-mode'];
+            return new Promise((resolve, reject) => {
+              const followRedirects = (url, depth = 0) => {
+                if (depth > 6) return reject(new Error('Too many redirects'));
+                const reqClient = url.protocol === 'http:' ? http : https;
+                const reqObj = reqClient.request(url, { method: 'GET', headers: nodeHeaders, agent: getProxyAgentForUrl(url) }, (resp) => {
+                  if (resp.headers.location && [301, 302, 303, 307, 308].includes(resp.statusCode)) {
+                    resp.resume();
+                    try {
+                      const next = new URL(resp.headers.location, url);
+                      if (isStubOrErrorUrl(next.toString()) && !isStubOrErrorUrl(url.toString())) {
+                        return reject(Object.assign(new Error(`Blocked redirect to stub URL: ${next.toString()}`), { statusCode: 403, isStubRedirect: true }));
+                      }
+                      return followRedirects(next, depth + 1);
+                    } catch { return reject(new Error('Invalid redirect')); }
+                  }
+                  const status = resp.statusCode || 502;
+                  if (status >= 400) {
+                    resp.resume();
+                    return reject(Object.assign(new Error(`Upstream status ${status}`), { statusCode: status }));
+                  }
+                  const chunks = [];
+                  resp.on('data', (chunk) => { chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)); });
+                  resp.on('end', () => resolve({
+                    body: Buffer.concat(chunks),
+                    finalUrl: url,
+                    statusCode: status,
+                    contentType: String(resp.headers['content-type'] || ''),
+                    contentRange: String(resp.headers['content-range'] || ''),
+                  }));
+                  resp.on('error', reject);
+                });
+                reqObj.setTimeout(30000, () => { reqObj.destroy(); reject(new Error('Node manifest timeout')); });
+                reqObj.on('error', reject);
+                reqObj.end();
+              };
+              followRedirects(manifestUrl);
+            });
+          };
+
+          const writeRewrittenManifestResponse = (bodyOrBuffer, resolvedUrl, contentTypeHint = '', statusCode = 200, contentRangeHint = '') => {
+            if (res.destroyed || res.writableEnded) return;
+            const rawBuf = Buffer.isBuffer(bodyOrBuffer)
+              ? bodyOrBuffer
+              : Buffer.from(String(bodyOrBuffer || ''), 'utf8');
+            const loweredContentType = normalizeMimeType(contentTypeHint);
+            const manifestPath = String(resolvedUrl?.pathname || '').toLowerCase();
+            const manifestRid = reqUrl.searchParams.get('rid') || storeProxyHeaders(requestHeaders);
+
+            const sniffedBinary = sniffMediaType(rawBuf);
+            const hasBinaryBytes = bufferHasBinaryControlBytes(rawBuf);
+            const isExplicitBinary =
+              isBinaryMediaMimeType(loweredContentType) ||
+              Boolean(sniffedBinary) ||
+              hasBinaryBytes;
+
+            const isHlsManifest =
+              !isExplicitBinary && (
+                isLikelyHlsManifestBuffer(rawBuf) ||
+                ((isPlaylistMimeType(loweredContentType) || manifestPath.endsWith('.m3u8')) &&
+                  !isLikelyDashManifestBuffer(rawBuf) &&
+                  isLikelyPlaylistTextBuffer(rawBuf, loweredContentType || manifestPath))
+              );
+            const isDashManifest =
+              !isExplicitBinary &&
+              !isHlsManifest && (
+                isLikelyDashManifestBuffer(rawBuf) ||
+                ((loweredContentType.includes('dash+xml') || manifestPath.endsWith('.mpd')) && !hasBinaryBytes)
+              );
+
+            if (!isHlsManifest && !isDashManifest) {
+              const passthroughCt =
+                sniffedBinary ||
+                (isBinaryMediaMimeType(loweredContentType) ? loweredContentType : '') ||
+                (isGenericBinaryMimeType(loweredContentType) && hasBinaryBytes ? 'video/mp2t' : '') ||
+                loweredContentType ||
+                'application/octet-stream';
+              const passthroughHeaders = {
+                'Content-Type': passthroughCt,
+                'Content-Length': rawBuf.length,
+                'Access-Control-Allow-Origin': '*',
+                'Accept-Ranges': 'bytes',
+                'Cache-Control': 'no-store',
+              };
+              if (contentRangeHint && statusCode === 206) {
+                passthroughHeaders['Content-Range'] = contentRangeHint;
+              }
+              res.writeHead(statusCode, passthroughHeaders);
+              res.end(rawBuf);
+              return;
+            }
+
+            const bodyText = rawBuf.toString('utf8');
+
+            if (isHlsManifest) {
+              const directEntry = parseSingleEntryRemotePlaylist(bodyText, resolvedUrl.toString());
+              if (directEntry?.url) {
+                res.writeHead(302, {
+                  Location: directEntry.url,
+                  'Access-Control-Allow-Origin': '*',
+                  'Cache-Control': 'no-store',
+                });
+                res.end();
+                return;
+              }
+            }
+
+            const rewritten = isHlsManifest
+              ? rewriteHlsManifest(bodyText, resolvedUrl.toString(), mediaProxyBaseUrl, manifestRid)
+              : rewriteDashManifest(bodyText, resolvedUrl.toString(), mediaProxyBaseUrl, manifestRid, { drmMode });
+
+            res.writeHead(200, {
+              'Content-Type': isHlsManifest ? 'application/vnd.apple.mpegurl' : 'application/dash+xml',
+              'Access-Control-Allow-Origin': '*',
+              'Cache-Control': 'no-store',
+              'Accept-Ranges': 'bytes',
+            });
+            res.end(rewritten);
+          };
+
+          const serveManifestViaNodeFallback = async (manifestUrl, headersOverride = null, allowElectronEscalation = false) => {
+            try {
+              const nodeManifest = await fetchManifestViaNode(manifestUrl, headersOverride);
+              writeRewrittenManifestResponse(
+                nodeManifest.body,
+                nodeManifest.finalUrl || manifestUrl,
+                nodeManifest.contentType,
+                nodeManifest.statusCode || 200,
+                nodeManifest.contentRange || ''
+              );
+              return true;
+            } catch (nodeFallbackErr) {
+              console.error('[PROXY] Node manifest fetch+rewrite failed:', nodeFallbackErr.message);
+              if (nodeFallbackErr.isStubRedirect) {
+                if (!res.destroyed && !res.writableEnded) {
+                  res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8', 'Access-Control-Allow-Origin': '*' });
+                  res.end('Forbidden: Upstream redirected to anti-hotlink stub');
+                }
+                return false;
+              }
+              if (
+                allowElectronEscalation &&
+                [403, 410, 503].includes(nodeFallbackErr.statusCode) &&
+                !tlsPolicy?.isHostAllowed?.(manifestUrl.toString()) &&
+                !res.destroyed &&
+                !res.writableEnded
+              ) {
+                console.warn(`[PROXY] Node manifest status ${nodeFallbackErr.statusCode} — escalating to Chromium fetch for rewrite: ${manifestUrl.hostname}`);
+                await fetchAndRewriteManifest(manifestUrl, 0, {
+                  headers: headersOverride || requestHeaders,
+                  method: 'GET',
+                  _isIptv: isIptvProfile,
+                  _skipNodeDirect: true,
+                }, 0);
+                return false;
+              }
+              if (isNodeCertificateError(nodeFallbackErr) && !tlsPolicy?.isHostAllowed?.(manifestUrl.toString())) {
+                notifyCertRejected(manifestUrl.toString(), nodeFallbackErr.code || nodeFallbackErr.message);
+              }
+              if (!res.destroyed && !res.writableEnded) {
+                streamFromUpstream(manifestUrl, { headers: headersOverride || requestHeaders, method: 'GET', _isIptv: isIptvProfile }, res);
+              }
+              return false;
+            }
+          };
+
+          const fetchAndRewriteManifest = async (manifestUrl, redirectCount = 0, requestOverride = null, attemptCount = 0) => {
+            if (res.destroyed || res.writableEnded) return;
+
+            if (tlsPolicy?.isHostAllowed?.(manifestUrl.toString())) {
+              await serveManifestViaNodeFallback(manifestUrl, requestOverride?.headers || requestHeaders, false);
+              return;
+            }
+
+            if (isIptvProfile && !forceElectronFetch && !requestOverride?._skipNodeDirect) {
+              await serveManifestViaNodeFallback(manifestUrl, requestOverride?.headers || requestHeaders, true);
+              return;
+            }
+
             const abortController = new AbortController();
             const manifestTimeout = setTimeout(
               () => abortController.abort(new Error('Manifest upstream timeout')),
               45000
             );
+            const manifestDisconnectState = { disconnected: false };
+            const onManifestDisconnect = () => {
+              manifestDisconnectState.disconnected = true;
+              abortController.abort();
+            };
+            res.on('close', onManifestDisconnect);
+
             const {
               requestHeaders: manifestRequestHeaders,
               fetchReferrer: manifestFetchReferrer,
               isCrossOriginReferer: manifestCrossOriginReferer,
-            } = prepareElectronFetchRequest(manifestUrl, requestOverride || { headers: requestHeaders, method: 'GET' });
+            } = prepareElectronFetchRequest(
+              manifestUrl,
+              requestOverride || { headers: requestHeaders, method: 'GET', _isIptv: isIptvProfile }
+            );
 
             try {
+              const incomingManifestCookie = getHeaderCaseInsensitive(requestOverride?.headers || requestHeaders, 'cookie') || '';
               await syncCookiesToElectronSession(
                 manifestUrl.toString(),
-                getHeaderCaseInsensitive(requestOverride?.headers || requestHeaders, 'cookie') || ''
+                incomingManifestCookie
               );
 
+              const useManifestCookies = !isIptvProfile || Boolean(incomingManifestCookie);
               const manifestFetchOpts = {
                 method: 'GET',
                 headers: manifestRequestHeaders,
-                credentials: 'include',
-                useSessionCookies: true,
-                redirect: 'manual',
+                credentials: useManifestCookies ? 'include' : 'omit',
+                useSessionCookies: useManifestCookies,
+                redirect: 'follow',
                 signal: abortController.signal,
                 bypassCustomProtocolHandlers: true,
               };
@@ -2098,150 +2606,170 @@ function createMediaProxyServerController(deps) {
               }
               const manifestResponse = await session.defaultSession.fetch(manifestUrl.toString(), manifestFetchOpts);
               clearTimeout(manifestTimeout);
+              if (manifestDisconnectState.disconnected || res.destroyed || res.writableEnded) {
+                res.removeListener('close', onManifestDisconnect);
+                await manifestResponse.body?.cancel?.().catch(() => { });
+                return;
+              }
 
               const statusCode = manifestResponse.status || 500;
               const location = manifestResponse.headers.get('location');
 
               if (location && [301, 302, 303, 307, 308].includes(statusCode) && redirectCount < 6) {
                 let nextUrl;
+                res.removeListener('close', onManifestDisconnect);
                 try {
                   nextUrl = new URL(location, manifestUrl);
                 } catch {
-                  streamFromElectronFetch(targetUrl, { headers: requestHeaders, method: 'GET' }, res);
+                  streamFromElectronFetch(manifestUrl, { headers: requestHeaders, method: req.method || 'GET', _requestId: requestId || null, _storedHeaders: storedHeaders || null, _isIptv: isIptvProfile }, res);
                   return;
                 }
                 console.log(`Proxy upstream redirect (${statusCode}): ${manifestUrl.toString()} -> ${nextUrl.toString()}`);
                 await manifestResponse.body?.cancel?.().catch(() => { });
-                return fetchAndRewriteManifest(nextUrl, redirectCount + 1);
+                return fetchAndRewriteManifest(nextUrl, redirectCount + 1, requestOverride, 0);
+              }
+
+              let resolvedManifestUrl = manifestUrl;
+              if (manifestResponse.url) {
+                try {
+                  resolvedManifestUrl = new URL(manifestResponse.url);
+                } catch { }
+              }
+
+              if (
+                resolvedManifestUrl.toString() !== manifestUrl.toString() &&
+                isStubOrErrorUrl(resolvedManifestUrl.toString()) &&
+                !isStubOrErrorUrl(manifestUrl.toString())
+              ) {
+                console.warn(`[PROXY][STUB-GUARD] Blocked Chromium manifest redirect to stub URL: ${resolvedManifestUrl.toString()}`);
+                res.removeListener('close', onManifestDisconnect);
+                await manifestResponse.body?.cancel?.().catch(() => { });
+                if (!res.headersSent) {
+                  res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8', 'Access-Control-Allow-Origin': '*' });
+                }
+                if (!res.writableEnded) {
+                  res.end('Forbidden: Upstream redirected to anti-hotlink stub');
+                }
+                return;
               }
 
               const contentType = String(manifestResponse.headers.get('content-type') || '');
-              const loweredContentType = contentType.toLowerCase();
-              const manifestPath = manifestUrl.pathname.toLowerCase();
-              const isBinaryVideoContent = loweredContentType.startsWith('video/') || loweredContentType.includes('octet-stream');
+              const contentRange = String(manifestResponse.headers.get('content-range') || '');
+              const loweredContentType = normalizeMimeType(contentType);
+              const manifestPath = resolvedManifestUrl.pathname.toLowerCase();
+              const isBinaryVideoContent = isBinaryMediaMimeType(loweredContentType);
+              const isGenericBinaryContent = isGenericBinaryMimeType(loweredContentType);
               const looksLikeManifest =
-                !isBinaryVideoContent && (
+                !isBinaryVideoContent &&
+                !isGenericBinaryContent && (
                   manifestPath.endsWith('.mpd') ||
                   manifestPath.endsWith('.m3u8') ||
                   loweredContentType.includes('dash+xml') ||
                   loweredContentType.includes('mpegurl') ||
-                  loweredContentType.includes('application/vnd.apple.mpegurl') ||
-                  loweredContentType.includes('application/x-mpegurl') ||
                   loweredContentType.includes('application/xml') ||
                   loweredContentType.includes('text/xml') ||
                   loweredContentType.includes('text/plain')
                 );
 
-              if (statusCode < 200 || statusCode >= 300 || !looksLikeManifest) {
-                await manifestResponse.body?.cancel?.().catch(() => { });
-                streamFromElectronFetch(targetUrl, { headers: requestHeaders, method: 'GET' }, res);
-                return;
-              }
-
-              const body = await manifestResponse.text();
-              const trimmedBody = body.trimStart();
-              const manifestRid = reqUrl.searchParams.get('rid') || storeProxyHeaders(requestHeaders);
-              const isHlsManifest = loweredContentType.includes('mpegurl') || manifestPath.endsWith('.m3u8') || trimmedBody.startsWith('#EXTM3U');
-              const isDashManifest = loweredContentType.includes('dash+xml') || manifestPath.endsWith('.mpd') || /^<\?xml|<MPD[\s>]/i.test(trimmedBody);
-              if (!isHlsManifest && !isDashManifest) {
-                res.writeHead(statusCode, {
-                  'Content-Type': contentType || 'application/octet-stream',
-                  'Access-Control-Allow-Origin': '*',
-                  'Cache-Control': 'no-store',
+              // Stream binary segments (e.g. video/MP2T or octet-stream disguised with .m3u8) directly
+              // from this already-open response without double-fetching or UTF-8 corruption.
+              if (statusCode >= 200 && statusCode < 300 && (isBinaryVideoContent || isGenericBinaryContent || !looksLikeManifest)) {
+                await sendElectronFetchResponse({
+                  response: manifestResponse,
+                  targetUrl: resolvedManifestUrl,
+                  options: {
+                    headers: requestOverride?.headers || requestHeaders,
+                    method: req.method || 'GET',
+                    _requestId: requestId || null,
+                    _storedHeaders: storedHeaders || null,
+                    _isIptv: isIptvProfile,
+                  },
+                  res,
+                  statusCode,
+                  incomingMethod: incomingMethodUpper,
+                  disconnectState: manifestDisconnectState,
+                  onClientDisconnect: onManifestDisconnect,
                 });
-                res.end(body);
                 return;
               }
 
-              if (isHlsManifest) {
-                const directEntry = parseSingleEntryRemotePlaylist(body, manifestUrl.toString());
-                if (directEntry?.url) {
-                  res.writeHead(302, {
-                    Location: directEntry.url,
-                    'Access-Control-Allow-Origin': '*',
-                    'Cache-Control': 'no-store',
-                  });
-                  res.end();
-                  return;
-                }
+              if (statusCode < 200 || statusCode >= 300) {
+                res.removeListener('close', onManifestDisconnect);
+                await manifestResponse.body?.cancel?.().catch(() => { });
+                streamFromElectronFetch(resolvedManifestUrl, {
+                  headers: requestOverride?.headers || requestHeaders,
+                  method: req.method || 'GET',
+                  _requestId: requestId || null,
+                  _storedHeaders: storedHeaders || null,
+                  _isIptv: isIptvProfile,
+                }, res);
+                return;
               }
 
-              const rewritten = isHlsManifest
-                ? rewriteHlsManifest(body, manifestUrl.toString(), mediaProxyBaseUrl, manifestRid)
-                : rewriteDashManifest(body, manifestUrl.toString(), mediaProxyBaseUrl, manifestRid, { drmMode });
-
-              res.writeHead(200, {
-                'Content-Type': isHlsManifest ? 'application/vnd.apple.mpegurl' : 'application/dash+xml',
-                'Access-Control-Allow-Origin': '*',
-                'Cache-Control': 'no-store',
-                'Accept-Ranges': 'bytes',
-              });
-              res.end(rewritten);
+              const rawBodyBuffer = Buffer.from(await manifestResponse.arrayBuffer());
+              res.removeListener('close', onManifestDisconnect);
+              writeRewrittenManifestResponse(rawBodyBuffer, resolvedManifestUrl, contentType, statusCode, contentRange);
             } catch (error) {
               clearTimeout(manifestTimeout);
+              res.removeListener('close', onManifestDisconnect);
+              if (manifestDisconnectState.disconnected || res.destroyed || res.writableEnded) return;
+
               const manifestErrorMessage = String(error?.message || '');
-              const isChromiumValidationFailure = /ERR_BLOCKED_BY_CLIENT|ERR_FAILED|ERR_INVALID_ARGUMENT|invalid referrer|invalid referrer policy|Redirect was cancelled/i.test(manifestErrorMessage);
-              const isUrlValidationError = /ERR_INVALID_ARGUMENT|Redirect was cancelled/i.test(manifestErrorMessage);
-              if (isUrlValidationError) {
-                console.warn(`[PROXY] Chromium error on manifest (${manifestErrorMessage}) – fetching via Node for rewrite: ${manifestUrl.toString()}`);
-                try {
-                  const nodeManifestBody = await new Promise((resolve, reject) => {
-                    const nodeHeaders = { ...(requestHeaders || {}) };
-                    delete nodeHeaders['host'];
-                    delete nodeHeaders['Host'];
-                    const followRedirects = (url, depth = 0) => {
-                      if (depth > 6) return reject(new Error('Too many redirects'));
-                      const reqClient = url.protocol === 'http:' ? http : https;
-                      const reqObj = reqClient.request(url, { method: 'GET', headers: nodeHeaders, agent: getProxyAgentForUrl(url) }, (resp) => {
-                        if (resp.headers.location && [301, 302, 303, 307, 308].includes(resp.statusCode)) {
-                          resp.resume();
-                          try {
-                            const next = new URL(resp.headers.location, url);
-                            return followRedirects(next, depth + 1);
-                          } catch { return reject(new Error('Invalid redirect')); }
-                        }
-                        let data = '';
-                        resp.setEncoding('utf8');
-                        resp.on('data', (chunk) => { data += chunk; });
-                        resp.on('end', () => resolve({ body: data, finalUrl: url }));
-                        resp.on('error', reject);
-                      });
-                      reqObj.setTimeout(30000, () => { reqObj.destroy(); reject(new Error('Node manifest timeout')); });
-                      reqObj.on('error', reject);
-                      reqObj.end();
-                    };
-                    followRedirects(manifestUrl);
-                  });
-                  const nodeRequestId = reqUrl.searchParams.get('rid') || storeProxyHeaders(requestHeaders);
-                  const nodeIsHls = /\.m3u8(?:\?|$)/i.test(manifestUrl.pathname);
-                  const nodeRewritten = nodeIsHls
-                    ? rewriteHlsManifest(nodeManifestBody.body, (nodeManifestBody.finalUrl || manifestUrl).toString(), mediaProxyBaseUrl, nodeRequestId)
-                    : rewriteDashManifest(nodeManifestBody.body, (nodeManifestBody.finalUrl || manifestUrl).toString(), mediaProxyBaseUrl, nodeRequestId, { drmMode });
-                  res.writeHead(200, {
-                    'Content-Type': nodeIsHls ? 'application/vnd.apple.mpegurl' : 'application/dash+xml',
-                    'Access-Control-Allow-Origin': '*',
-                    'Cache-Control': 'no-store',
-                    'Accept-Ranges': 'bytes',
-                  });
-                  res.end(nodeRewritten);
-                  return;
-                } catch (nodeFallbackErr) {
-                  console.error('[PROXY] Node manifest fetch+rewrite also failed:', nodeFallbackErr.message);
-                  streamFromUpstream(targetUrl, { headers: requestHeaders, method: 'GET' }, res);
+              const isCertError = isChromiumCertificateError(manifestErrorMessage);
+              if (isCertError) {
+                if (tlsPolicy?.isHostAllowed?.(manifestUrl.toString())) {
+                  console.warn(`[PROXY] Chromium cert error on opted-in manifest — fetching via Node for rewrite: ${manifestUrl.hostname}`);
+                  await serveManifestViaNodeFallback(manifestUrl, requestOverride?.headers || requestHeaders);
                   return;
                 }
+                console.warn(`[PROXY] Blocked untrusted HTTPS certificate for manifest: ${manifestUrl.hostname} (${manifestErrorMessage})`);
+                notifyCertRejected(manifestUrl.toString(), manifestErrorMessage);
+                if (!res.headersSent) {
+                  res.writeHead(502, {
+                    'Content-Type': 'text/plain; charset=utf-8',
+                    'Access-Control-Allow-Origin': '*',
+                    'Cache-Control': 'no-store',
+                  });
+                }
+                if (!res.writableEnded) {
+                  res.end('Untrusted HTTPS certificate');
+                }
+                return;
+              }
+
+              const isChromiumValidationFailure = /ERR_BLOCKED_BY_CLIENT|ERR_FAILED|ERR_INVALID_ARGUMENT|invalid referrer|invalid referrer policy|Redirect was cancelled/i.test(manifestErrorMessage);
+              const isUrlValidationError = /ERR_INVALID_ARGUMENT|Redirect was cancelled/i.test(manifestErrorMessage);
+              const isTransientNetError =
+                error?.name === 'AbortError' ||
+                /ERR_CONNECTION_RESET|ERR_CONNECTION_CLOSED|ERR_HTTP2_PROTOCOL_ERROR|ERR_NETWORK_CHANGED|ERR_EMPTY_RESPONSE|ERR_TIMED_OUT|ERR_CONNECTION_TIMED_OUT|Manifest upstream timeout/i.test(manifestErrorMessage);
+
+              if (isUrlValidationError) {
+                console.warn(`[PROXY] Chromium error on manifest (${manifestErrorMessage}) – fetching via Node for rewrite: ${manifestUrl.toString()}`);
+                await serveManifestViaNodeFallback(manifestUrl, requestOverride?.headers || requestHeaders);
+                return;
+              }
+              if (isTransientNetError && attemptCount < MAX_RETRIES) {
+                const retryDelayMs = BASE_DELAY * (attemptCount + 1);
+                console.warn(`[PROXY] Transient manifest fetch error (${manifestErrorMessage}) — retrying (${attemptCount + 1}/${MAX_RETRIES}) in ${retryDelayMs}ms`);
+                setTimeout(() => {
+                  if (!res.destroyed && !res.writableEnded) {
+                    void fetchAndRewriteManifest(manifestUrl, redirectCount, requestOverride, attemptCount + 1);
+                  }
+                }, retryDelayMs);
+                return;
               }
               if (isChromiumValidationFailure && manifestFetchReferrer) {
                 console.warn(`Retrying manifest fetch without referrer for ${manifestUrl.toString()}`);
                 const retryOverride = {
                   headers: { ...(requestHeaders || {}) },
                   method: 'GET',
+                  _isIptv: isIptvProfile,
                 };
                 stripHeaderCaseInsensitive(retryOverride.headers, 'referer');
                 stripHeaderCaseInsensitive(retryOverride.headers, 'origin');
-                return fetchAndRewriteManifest(manifestUrl, redirectCount, retryOverride);
+                return fetchAndRewriteManifest(manifestUrl, redirectCount, retryOverride, attemptCount);
               }
-              streamFromElectronFetch(targetUrl, { headers: requestHeaders, method: 'GET' }, res);
+              streamFromElectronFetch(manifestUrl, { headers: requestOverride?.headers || requestHeaders, method: 'GET', _isIptv: isIptvProfile }, res);
             }
           };
 

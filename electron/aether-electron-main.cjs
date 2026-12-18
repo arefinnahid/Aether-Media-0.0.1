@@ -32,7 +32,15 @@ const pathAccessGuard = createPathAccessGuard();
 app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
 
 app.on('certificate-error', (event, webContents, url, error, certificate, callback) => {
-  tlsPolicy.handleElectronCertificateError({ event, webContents, url, error, certificate, callback });
+  tlsPolicy.handleElectronCertificateError({
+    event,
+    webContents,
+    fallbackWebContents: () => (typeof getTargetWindow === 'function' ? getTargetWindow()?.webContents : null),
+    url,
+    error,
+    certificate,
+    callback,
+  });
 });
 
 // Hardware acceleration configuration
@@ -315,6 +323,20 @@ const {
 
 
 
+const notifyProxyCertificateRejected = async ({ url, error }) => {
+  const win = typeof getTargetWindow === 'function' ? getTargetWindow() : null;
+  const targetWc = win && !win.isDestroyed() ? win.webContents : null;
+  if (!targetWc || targetWc.isDestroyed()) return;
+  const certInfo = await tlsPolicy.probeCertificateInfo(url).catch(() => ({ fingerprint: null, issuerName: '' }));
+  tlsPolicy.emitCertificateRejected({
+    webContents: targetWc,
+    url,
+    error,
+    fingerprint: certInfo?.fingerprint || null,
+    issuerName: certInfo?.issuerName || '',
+  });
+};
+
 const mediaProxyController = createMediaProxyServerController({
   app,
   session,
@@ -336,6 +358,8 @@ const mediaProxyController = createMediaProxyServerController({
   rewriteM3u8ForLocalServer,
   parseSingleEntryMediaPlaylist,
   parseSingleEntryRemotePlaylist,
+  tlsPolicy,
+  onCertificateRejected: notifyProxyCertificateRejected,
   onServerStarted: ({ mediaProxyServer: srv, mediaServerOrigin: origin, mediaProxyBaseUrl: baseUrl }) => {
     mediaProxyServer = srv;
     mediaServerOrigin = origin;
@@ -446,6 +470,9 @@ const {
   pickPreferredPlayableUrlFromPlaywrightResult,
   abortActiveYtdlpExtractions,
   probeMediaUrl,
+  tlsPolicy,
+  getProxyAgentForUrl,
+  onCertificateRejected: notifyProxyCertificateRejected,
 });
 getActiveFetchIdFn = getActiveFetchId;
 
@@ -597,10 +624,12 @@ function registerSessionWebRequestHooks() {
       (url.pathname.endsWith('.m3u8') || url.pathname.endsWith('.ts') || url.pathname.endsWith('.m3u'))
     );
     if (isIptvRequest) {
-      let ua = details.requestHeaders['User-Agent'] || details.requestHeaders['user-agent'] || DESKTOP_USER_AGENT;
-      ua = ua.replace(/Mozilla\/[^\s]+/, 'Aether').replace(/Chrome\/[^\s]+/, '').replace(/Safari\/[^\s]+/, '').trim().replace(/\s+/g, ' ');
-      details.requestHeaders['User-Agent'] = ua;
-      if (details.requestHeaders['user-agent']) delete details.requestHeaders['user-agent'];
+      const existingUa = String(details.requestHeaders['User-Agent'] || details.requestHeaders['user-agent'] || '');
+      const isCustomPlayerUa = /^(?:vlc|libvlc|lavf|mpv|kodi|exoplayer|ffmpeg)\b/i.test(existingUa);
+      if (!isCustomPlayerUa) {
+        details.requestHeaders['User-Agent'] = 'VLC/3.0.21 LibVLC/3.0.21';
+        if (details.requestHeaders['user-agent']) delete details.requestHeaders['user-agent'];
+      }
     }
 
     callback({ requestHeaders: details.requestHeaders });

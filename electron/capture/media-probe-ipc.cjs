@@ -17,11 +17,11 @@ function createMediaProbeIpc({
    * Verifies if a URL is a direct media stream even without file extensions.
    */
   // Parallel probe racing direct vs proxied with 6-second timeout
-  async function probeMediaUrl(url, headers = {}) {
+  async function probeMediaUrl(url, headers = {}, options = {}) {
     const ffprobePath = getFfprobePath();
     const mediaServerOrigin = getMediaServerOrigin();
     let proxyUrl = null;
-    if (mediaServerOrigin && url.startsWith('http') && !url.includes('127.0.0.1')) {
+    if (!options?.skipProxyFallback && mediaServerOrigin && url.startsWith('http') && !url.includes('127.0.0.1')) {
       proxyUrl = `${mediaServerOrigin}/proxy?url=${encodeURIComponent(url)}`;
     }
     return probeStreamParallel(url, {
@@ -64,6 +64,8 @@ function createMediaProbeIpc({
               const storedItem = proxyRequestHeaderStore.get(rid);
               if (storedItem && storedItem.headers) {
                 Object.assign(probeHeaders, storedItem.headers);
+                delete probeHeaders['x-aether-iptv'];
+                delete probeHeaders['x-aether-force-electron-fetch'];
                 console.log('[probe-current-media] Successfully attached proxy headers via rid:', rid);
               } else {
                 console.warn('[probe-current-media] No proxy headers found in store for rid:', rid);
@@ -179,11 +181,20 @@ function createMediaProbeIpc({
           };
         }
 
-        console.log('[probe-current-media] Probing:', ffprobeUrl.substring(0, 100), isLocal ? '(local)' : '(remote)');
+        const isProxiedHlsManifest =
+          !isLocal &&
+          Boolean(proxyUpstreamUrl && url !== proxyUpstreamUrl) &&
+          /\.m3u8(?:[?&#]|$)/i.test(proxyUpstreamUrl);
+
+        console.log('[probe-current-media] Probing:', ffprobeUrl.substring(0, 100), isLocal ? '(local)' : isProxiedHlsManifest ? '(proxied-hls)' : '(remote)');
 
         let result = null;
         try {
-          result = await probeMediaUrl(ffprobeUrl, isLocal ? {} : probeHeaders);
+          if (isProxiedHlsManifest) {
+            result = await probeMediaUrl(url, {}, { skipProxyFallback: true });
+          } else {
+            result = await probeMediaUrl(ffprobeUrl, isLocal ? {} : probeHeaders);
+          }
           console.log('[probe-current-media] ffprobe result streams count:', result?.streams?.length || 0);
         } catch (err) {
           console.error('[probe-current-media] probeMediaUrl threw error:', err);
@@ -195,10 +206,10 @@ function createMediaProbeIpc({
           // The local proxy URL (http://127.0.0.1:{port}/proxy?url=...&rid=...) routes
           // through our proxy server which syncs Electron session cookies and stored
           // headers automatically, bypassing any 403/auth issues.
-          if (proxyUpstreamUrl && url !== proxyUpstreamUrl) {
+          if (!isProxiedHlsManifest && proxyUpstreamUrl && url !== proxyUpstreamUrl) {
             console.log('[probe-current-media] ffprobe got 0 streams — retrying via local proxy URL...');
             try {
-              result = await probeMediaUrl(url, {});
+              result = await probeMediaUrl(url, {}, { skipProxyFallback: true });
               console.log('[probe-current-media] Proxy retry streams count:', result?.streams?.length || 0);
             } catch (retryErr) {
               console.warn('[probe-current-media] Proxy retry failed:', retryErr?.message || retryErr);
@@ -358,8 +369,9 @@ function createMediaProbeIpc({
                 console.log('[probe-current-media] HLS manifest parsed - updated codecs and bitrate:', { videoCodec, audioCodec, bitrate });
 
                 // ── Segment Probe Fallback ──
-                // If codecs are still missing (no CODECS tag in manifest), probe a .ts segment
-                if (!videoCodec || !audioCodec) {
+                // If codecs are still missing (no CODECS tag in manifest), probe a .ts segment ONLY for local files.
+                // For remote network streams, MSE/Shaka in the renderer extracts codecs without competing for network bandwidth.
+                if ((!videoCodec || !audioCodec) && isLocal) {
                   console.log('[probe-current-media] Codecs still missing after manifest parse. Attempting segment probe...');
                   try {
                     let segmentManifestText = manifestText;

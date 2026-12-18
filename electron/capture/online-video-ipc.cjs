@@ -5,6 +5,7 @@ const https = require('https');
 const createGenericCaptureHelpers = require('../generic-capture-main.cjs');
 const { isStubOrErrorUrl } = require('../media-scoring-pipeline.cjs');
 const { extractCleanYtdlpErrorMessage: defaultExtractCleanYtdlpErrorMessage } = require('../media-providers.cjs');
+const { isChromiumCertificateError, isNodeCertificateError } = require('../tls-policy.cjs');
 
 function createOnlineVideoIpc({
   app,
@@ -54,6 +55,9 @@ function createOnlineVideoIpc({
   pickPreferredPlayableUrlFromPlaywrightResult,
   abortActiveYtdlpExtractions,
   probeMediaUrl,
+  tlsPolicy = null,
+  getProxyAgentForUrl = null,
+  onCertificateRejected = null,
 }) {
   const genericPlaywrightCache = new Map();               // cache for generic webpage extraction
 
@@ -133,11 +137,11 @@ function createOnlineVideoIpc({
     const buildHeaders = (extra = {}) => {
       const h = {
         'User-Agent': ua,
-        'Referer': referer,
         'Accept': '*/*',
         'Accept-Language': 'en-US,en;q=0.9',
         ...extra
       };
+      if (referer) h['Referer'] = referer;
       if (cookie) h['Cookie'] = cookie;
       return h;
     };
@@ -170,6 +174,55 @@ function createOnlineVideoIpc({
       };
     };
 
+    const analyzeNodeProbeResponse = (res, resolvedUrl) => {
+      if (!res || (res.statusCode || 500) >= 400) return null;
+      const contentType = String(res.headers?.['content-type'] || '').toLowerCase();
+      const contentDisposition = String(res.headers?.['content-disposition'] || '').toLowerCase();
+      const isMediaMime = contentType.startsWith('video/') ||
+        contentType.startsWith('audio/') ||
+        contentType.includes('mpegurl') ||
+        contentType.includes('x-mpegurl') ||
+        contentType.includes('dash') ||
+        contentType.includes('mpd') ||
+        contentType.includes('application/octet-stream');
+      if (contentType.includes('text/html') || contentType.includes('application/xhtml+xml')) {
+        return { isHtml: true };
+      }
+      if (!isMediaMime) return null;
+      return {
+        isMedia: true,
+        contentType,
+        contentLength: res.headers?.['content-length'] || null,
+        contentDisposition,
+        finalUrl: resolvedUrl || null,
+      };
+    };
+
+    const probeViaNode = (probeUrl, extraHeaders = {}) => new Promise((resolve, reject) => {
+      try {
+        const parsed = new URL(probeUrl);
+        const mod = parsed.protocol === 'https:' ? https : http;
+        const agent = typeof getProxyAgentForUrl === 'function' ? getProxyAgentForUrl(parsed) : undefined;
+        const req = mod.request({
+          hostname: parsed.hostname,
+          port: parsed.port || (parsed.protocol === 'https:' ? 443 : 80),
+          path: parsed.pathname + parsed.search,
+          method: 'GET',
+          headers: buildHeaders(extraHeaders),
+          agent,
+          timeout: 6000,
+        }, (res) => {
+          res.resume();
+          resolve(analyzeNodeProbeResponse(res, probeUrl));
+        });
+        req.on('error', reject);
+        req.on('timeout', () => { req.destroy(); reject(new Error('timeout')); });
+        req.end();
+      } catch (e) {
+        reject(e);
+      }
+    });
+
     // ── Step 0: Resolve redirect chain using Node.js native HTTP ──────
     // Electron's fetch with redirect:'manual' throws "Redirect was cancelled",
     // so we use Node's native https/http modules which properly return 3xx
@@ -183,12 +236,14 @@ function createOnlineVideoIpc({
           const parsed = new URL(currentUrl);
           const mod = parsed.protocol === 'https:' ? https : http;
           const reqHeaders = buildHeaders();
+          const agent = typeof getProxyAgentForUrl === 'function' ? getProxyAgentForUrl(parsed) : undefined;
           const req = mod.request({
             hostname: parsed.hostname,
             port: parsed.port || (parsed.protocol === 'https:' ? 443 : 80),
             path: parsed.pathname + parsed.search,
             method: 'HEAD',
             headers: reqHeaders,
+            agent,
             timeout: 5000
           }, (res) => {
             // Consume any data to free the socket
@@ -219,7 +274,19 @@ function createOnlineVideoIpc({
       }
     } catch (err) {
       console.log(`[SMART-PROBE][REDIRECT-RESOLVE] Failed for ${urlStr}: ${err.message}`);
+      if (isNodeCertificateError(err) && !tlsPolicy?.isHostAllowed?.(urlStr) && typeof onCertificateRejected === 'function') {
+        Promise.resolve(onCertificateRejected({ url: urlStr, error: err.code || err.message })).catch(() => { });
+      }
       // Fall through — resolvedUrl stays as urlStr
+    }
+
+    if (tlsPolicy?.isHostAllowed?.(resolvedUrl)) {
+      try {
+        const optedInProbe = await probeViaNode(resolvedUrl, { 'Range': 'bytes=0-0' });
+        if (optedInProbe) return optedInProbe;
+      } catch (err) {
+        console.log(`[SMART-PROBE][OPT-IN-NODE] Failed for ${resolvedUrl}: ${err.message}`);
+      }
     }
 
     // ── Step 1: HEAD check (on resolved URL, fallback to original) ──
@@ -239,6 +306,9 @@ function createOnlineVideoIpc({
       if (result) return result;
     } catch (err) {
       console.log(`[SMART-PROBE][HEAD] Failed/timed out for ${resolvedUrl}: ${err.message}`);
+      if (isChromiumCertificateError(err) && !tlsPolicy?.isHostAllowed?.(resolvedUrl) && typeof onCertificateRejected === 'function') {
+        Promise.resolve(onCertificateRejected({ url: resolvedUrl, error: err.message })).catch(() => { });
+      }
     }
 
     // ── Step 2: GET with Range on the resolved URL ──
@@ -257,6 +327,9 @@ function createOnlineVideoIpc({
       if (result) return result;
     } catch (err) {
       console.log(`[SMART-PROBE][GET-RANGE] Failed/timed out for ${resolvedUrl}: ${err.message}`);
+      if (isChromiumCertificateError(err) && !tlsPolicy?.isHostAllowed?.(resolvedUrl) && typeof onCertificateRejected === 'function') {
+        Promise.resolve(onCertificateRejected({ url: resolvedUrl, error: err.message })).catch(() => { });
+      }
     }
 
     return null;
@@ -391,12 +464,20 @@ function createOnlineVideoIpc({
         let isDirectMedia = false;
         let confirmedMimeType = '';
 
+        const IPTV_PLAYER_USER_AGENT = 'VLC/3.0.21 LibVLC/3.0.21';
+        const isHlsUrlLike = /\.m3u8?(?:$|\?|#)/i.test(safeUrl);
+        const hasCustomUa = Boolean(iptvHttpHeaders?.['user-agent']);
+        const hasExplicitReferer = Boolean(customReferer || iptvHttpHeaders?.['referer']);
+        const useIptvProfile = Boolean(isFromPlaylist || (isHlsUrlLike && !hasExplicitReferer && !iptvHttpHeaders?.['cookie']));
+        const defaultStreamUa = useIptvProfile && !hasCustomUa ? IPTV_PLAYER_USER_AGENT : DESKTOP_USER_AGENT;
+
         if (isUnambiguousMediaUrl(safeUrl, isFromPlaylist)) {
           console.log(`[SMART-PROBE] Fast path for unambiguous media extension: ${safeUrl}`);
           const isDash = /\.mpd(?:$|\?|#)/i.test(safeUrl);
           const isHls = /\.m3u8(?:$|\?|#)/i.test(safeUrl);
 
-          const probeHeadersInput = { 'User-Agent': DESKTOP_USER_AGENT };
+          const probeHeadersInput = { 'User-Agent': defaultStreamUa };
+          if (useIptvProfile) probeHeadersInput['x-aether-iptv'] = '1';
           if (customReferer) probeHeadersInput['Referer'] = customReferer;
           if (iptvHttpHeaders) {
             if (iptvHttpHeaders['user-agent']) probeHeadersInput['User-Agent'] = iptvHttpHeaders['user-agent'];
@@ -421,7 +502,7 @@ function createOnlineVideoIpc({
 
         console.log(`[SMART-PROBE] Performing fast header check: ${safeUrl}`);
         reportCaptureProgress('Checking direct media...', { engine: 'probe', phase: 'headers' });
-        const checkHeaders = { 'User-Agent': DESKTOP_USER_AGENT };
+        const checkHeaders = { 'User-Agent': defaultStreamUa };
         if (customReferer) checkHeaders['Referer'] = customReferer;
         // Merge IPTV headers for the fast check
         if (iptvHttpHeaders) {
@@ -444,7 +525,8 @@ function createOnlineVideoIpc({
           console.log(`[SMART-PROBE] Confirmed media via headers: ${headerInfo.contentType}`);
           isDirectMedia = true;
           confirmedMimeType = headerInfo.contentType;
-          if (headerInfo.finalUrl && headerInfo.finalUrl !== safeUrl) {
+          const isManifestExt = /\.(?:m3u8|mpd)(?:$|\?|#)/i.test(safeUrl);
+          if (headerInfo.finalUrl && headerInfo.finalUrl !== safeUrl && !isManifestExt && !isStubOrErrorUrl(headerInfo.finalUrl)) {
             console.log(`[SMART-PROBE] Resolved final URL from redirect: ${headerInfo.finalUrl}`);
             safeUrl = headerInfo.finalUrl;
           }
@@ -462,7 +544,7 @@ function createOnlineVideoIpc({
           try {
             console.log(`[SMART-PROBE] Checking if direct media: ${safeUrl}`);
             reportCaptureProgress('Analyzing direct stream...', { engine: 'probe', phase: 'ffprobe' });
-            const probeHeadersInput = { 'User-Agent': DESKTOP_USER_AGENT };
+            const probeHeadersInput = { 'User-Agent': defaultStreamUa };
             if (customReferer) probeHeadersInput['Referer'] = customReferer;
             // Merge IPTV playlist headers (cookie, user-agent, referer) into probe
             if (iptvHttpHeaders) {
@@ -476,9 +558,13 @@ function createOnlineVideoIpc({
 
             // Build proxyHeaders from customReferer + iptvHttpHeaders
             const probeHeaders = {
-              'user-agent': DESKTOP_USER_AGENT,
-              'x-aether-force-electron-fetch': '1'
+              'user-agent': defaultStreamUa,
             };
+            if (useIptvProfile) {
+              probeHeaders['x-aether-iptv'] = '1';
+            } else {
+              probeHeaders['x-aether-force-electron-fetch'] = '1';
+            }
             if (customReferer) {
               probeHeaders['referer'] = customReferer;
             }

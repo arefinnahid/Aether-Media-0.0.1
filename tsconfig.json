@@ -29,5 +29,5 @@
     "noUnusedParameters": true,
     "noFallthroughCasesInSwitch": true
   },
-  "include": ["renderer", "core", "vite.config.ts"]
+  "include": ["renderer", "core", "server.ts", "vite.config.ts"]
 }

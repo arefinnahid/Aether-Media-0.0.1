@@ -77,6 +77,7 @@ export interface UsePlaybackEngineParams {
   onDrmDiagnosticsUpdate?: (snapshot: DrmDiagnosticsSnapshot | null) => void;
   onDrmFatalError?: (userMessage: string) => void;
   onBeforeHlsMuxLoad?: (muxUrl: string, startSec: number, knownDurationSec?: number) => void;
+  onVariantChanged?: () => void;
 }
 
 export function usePlaybackEngine(params: UsePlaybackEngineParams) {
@@ -150,9 +151,19 @@ export function usePlaybackEngine(params: UsePlaybackEngineParams) {
     onDrmDiagnosticsUpdate,
     onDrmFatalError,
     onBeforeHlsMuxLoad,
+    onVariantChanged,
   } = params;
 
   const drmRecoveryAttemptRef = useRef<number>(0);
+  const liveReloadTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const clearLiveReloadTimer = useCallback(() => {
+    if (liveReloadTimerRef.current) {
+      clearTimeout(liveReloadTimerRef.current);
+      liveReloadTimerRef.current = null;
+    }
+    liveReloadPendingRef.current = false;
+  }, [liveReloadPendingRef]);
 
   const clearDeadStreamTimer = useCallback(() => {
     if (deadStreamTimerRef.current) {
@@ -346,15 +357,22 @@ export function usePlaybackEngine(params: UsePlaybackEngineParams) {
         return;
       }
 
+      const isUsingShaka = Boolean(shakaRef.current || activeEngineRef.current === "shaka" || isHlsSource || isDashSource);
+      const rawElementSrc = videoRef.current?.currentSrc || videoSrc;
+      const resolvedVideoUrl =
+        isUsingShaka && videoSrc && /^blob:/i.test(String(rawElementSrc || ""))
+          ? videoSrc
+          : rawElementSrc || videoSrc;
+
       if (videoRef.current) {
-        const curSrc = videoRef.current.currentSrc || videoSrc;
+        const curSrc = isUsingShaka ? videoSrc : (videoRef.current.currentSrc || videoSrc);
         pendingRetrySeekTimeRef.current =
           getHlsMuxStartOffset(curSrc) + (Number.isFinite(videoRef.current.currentTime) ? videoRef.current.currentTime : 0);
         console.log("Saving seek time:", pendingRetrySeekTimeRef.current);
       }
 
       const error = videoRef.current?.error;
-      const currentVideoUrl = videoRef.current?.currentSrc || videoSrc;
+      const currentVideoUrl = resolvedVideoUrl;
       const driveInputLike = isDrivePlaybackLike(loadedUrlInputRef.current);
 
       if (retryNextStream("retry")) {
@@ -440,7 +458,8 @@ export function usePlaybackEngine(params: UsePlaybackEngineParams) {
         }
 
         const attempts = liveReloadAttemptsRef.current ?? 0;
-        if (attempts < 3) {
+        const urlToReload = videoSrc || currentVideoUrl;
+        if (attempts < 3 && urlToReload && !/^blob:/i.test(urlToReload)) {
           liveReloadAttemptsRef.current = attempts + 1;
           liveReloadPendingRef.current = true;
           console.warn(`[LIVE-RELOAD] Live stream error — reloading fresh manifest (attempt ${attempts + 1}/3)`);
@@ -448,14 +467,38 @@ export function usePlaybackEngine(params: UsePlaybackEngineParams) {
           setIsOnlineLoading(true);
           setOnlineLoadingText("Reconnecting...");
           setVideoTitle("Reconnecting...");
-          const urlToReload = currentVideoUrl || videoSrc;
-          setTimeout(() => {
+          clearLiveReloadTimer();
+          liveReloadPendingRef.current = true;
+          liveReloadTimerRef.current = setTimeout(() => {
+            liveReloadTimerRef.current = null;
             liveReloadPendingRef.current = false;
-            if (shakaRef.current && urlToReload) {
-              shakaRef.current.load(urlToReload).catch((err: any) => {
-                console.error("[LIVE-RELOAD] Reload failed:", err);
-              });
+            const activeShaka = shakaRef.current;
+            if (!activeShaka || videoSrc !== urlToReload) {
+              isRetryingStreamRef.current = false;
+              return;
             }
+            activeShaka
+              .load(urlToReload)
+              .then(() => {
+                if (shakaRef.current !== activeShaka) return;
+                isRetryingStreamRef.current = false;
+                liveReloadAttemptsRef.current = 0;
+                setIsOnlineLoading(false);
+                setOnlineLoadingText("");
+                if (stableVideoTitleRef.current) {
+                  setVideoTitle(stableVideoTitleRef.current);
+                }
+                if (videoRef.current && (videoRef.current.paused || autoPlayPendingRef.current)) {
+                  videoRef.current.play().catch(() => { });
+                }
+              })
+              .catch((err: any) => {
+                console.error("[LIVE-RELOAD] Reload failed:", err);
+                isRetryingStreamRef.current = false;
+                if (shakaRef.current === activeShaka) {
+                  handleVideoErrorRef.current?.();
+                }
+              });
           }, Math.min(2000 * (attempts + 1), 6000));
           return;
         }
@@ -478,7 +521,7 @@ export function usePlaybackEngine(params: UsePlaybackEngineParams) {
       unfreezeFrame(true);
       setIsOnlineLoading(false);
       setOnlineLoadingText("");
-      if (wasRetrying || (error && /^https?:\/\//i.test(String(currentVideoUrl || '')))) {
+      if (wasRetrying || ((error || isUsingShaka) && /^https?:\/\//i.test(String(currentVideoUrl || "")))) {
         setIsPlaying(false);
         setVideoTitle("Stream unavailable");
         if (!plPlayingEntryIdRef.current && (loadedUrlInputRef.current || activeQualityMetaRef?.current?.sourcePageUrl)) {
@@ -491,7 +534,7 @@ export function usePlaybackEngine(params: UsePlaybackEngineParams) {
         }
       }
     },
-    [retryNextStream, triggerDeadStreamCheck, tryAutoPlay, unfreezeFrame, videoSrc, isHlsSource, isDashSource, currentLocalFilePath]
+    [retryNextStream, triggerDeadStreamCheck, clearLiveReloadTimer, tryAutoPlay, unfreezeFrame, videoSrc, isHlsSource, isDashSource, currentLocalFilePath]
   );
 
   const failedMuxUrlsRef = useRef<Set<string>>(new Set());
@@ -534,6 +577,7 @@ export function usePlaybackEngine(params: UsePlaybackEngineParams) {
     destroyActivePlayer();
 
     liveReloadAttemptsRef.current = 0;
+    clearLiveReloadTimer();
     hasPlaybackStartedForSrcRef.current = false;
     drmRecoveryAttemptRef.current = 0;
     if (isDrmRecoveringRef) isDrmRecoveringRef.current = false;
@@ -632,12 +676,14 @@ export function usePlaybackEngine(params: UsePlaybackEngineParams) {
           setVideoSrc(targetMuxUrl);
           return true;
         },
+        onVariantChanged,
         onDrmDiagnosticsUpdate,
         onDrmFatalError,
       });
 
       return () => {
         cancelled = true;
+        clearLiveReloadTimer();
         destroyActivePlayer();
       };
     }

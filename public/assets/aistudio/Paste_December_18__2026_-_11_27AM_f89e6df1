@@ -1,0 +1,432 @@
+PS D:\Projects\Aether Media 0.0.1> npm run app
+
+> aether-media@0.0.1 app
+> npm run build && electron electron/aether-electron-main.cjs
+
+
+> aether-media@0.0.1 build
+> npm run build:ass && vite build && npm run build:adblock
+
+
+> aether-media@0.0.1 build:ass
+> node resources/scripts/sync-jassub-assets.js
+
+[JASSUB] Synced worker & WASM assets into resources/public/ass
+vite v7.2.4 building client environment for production...
+(node:7224) [DEP0205] DeprecationWarning: `module.register()` is deprecated. Use `module.registerHooks()` instead.
+(Use `node --trace-deprecation ...` to show where the warning was created)
+transforming (1) renderer\main.tsx
+/assets/tuba-logo-ads.png referenced in /assets/tuba-logo-ads.png didn't resolve at build time, it will remain unchanged to be resolved at runtime
+✓ 489 modules transformed.
+[plugin vite:singlefile] 
+
+[plugin vite:singlefile] Inlining: index-zY5p9o4H.js
+[plugin vite:singlefile] Inlining: style-DN9rp-Ej.css
+dist/worker-DDYKJb92.js     41.88 kB
+dist/fonts-DEEzRGWC.js      49.12 kB
+dist/index.html          8,052.47 kB │ gzip: 3,122.70 kB
+✓ built in 22.13s
+
+> aether-media@0.0.1 build:adblock
+> node resources/scripts/build-adblock-cache.js
+
+Reading bundled filters from: D:\Projects\Aether Media 0.0.1\resources\adblock\bundled-filters.txt
+Fetching latest uBO resources.json...
+Wrote merged AdGuard + uBO resources bundle: D:\Projects\Aether Media 0.0.1\resources\adblock\resources.json
+Parsing rules + scriptlets + redirects (this may take a few seconds)...
+Compiled resources=64, scriptlets=150
+Serializing engine...
+Writing binary engine to: D:\Projects\Aether Media 0.0.1\resources\adblock\pw-engine-v11.bin
+Successfully pre-compiled AdGuard-parity adblocker engine!
+
+[local-route-cache] Loaded 8 entries from C:\Users\arefi\AppData\Roaming\Electron\cache\local-route-cache.json
+Using Playwright browsers from: D:\Projects\Aether Media 0.0.1\ms-playwright
+Playwright-extra with stealth loaded
+Initial yt-dlp resolved path: C:\Users\arefi\AppData\Roaming\Electron\bin\yt-dlp.exe
+[stream-route-cache] Loaded 66 entries from disk (66 total, expired filtered)
+[AdBlock] Loaded engine from serialized cache (instant)
+[AdBlock] Enabled in Electron session
+[SYSTEM] Session and network cache cleared for fresh start (localStorage preserved)
+Media proxy started at: http://127.0.0.1:18652/proxy?url=
+[DRM] Electron components ready
+[SCRAPING] Options updated: { headless: false, stealth: true, adblock: true, timeout: 60 }
+[SYSTEM] Updated custom downloader proxy to: none
+[DOWNLOAD] Set max concurrent downloads to: 3
+[IPTV-HEADERS] None received from renderer
+[YTDLP] Aborting previous active yt-dlp extraction session due to new request
+[SMART-PROBE] Fast path for unambiguous media extension: https://go.skym3u.dev/live/d0c6/33faac046489f768187b20f9ad054a34a24ecf8e4e293454eacf5777c578be244dc1b5a92ec9f47bb115fca6e4a8869908fe418594c11d39fef2e7d8202a0883e1e0eb33bccb50ba8b1f6a24e00135aacec18180c425b23298108f0290fcf1a20d8995ed644e6af52a29f3d7c5.m3u8?s=7d5d&id=7zzfvy
+>>> PLAYING URL: http://127.0.0.1:18652/proxy?url=https%3A%2F%2Fgo.skym3u.dev%2Flive%2Fd0c6%2F33faac046489f768187b20f9ad054a34a24ecf8e4e293454eacf5777c578be244dc1b5a92ec9f47bb115fca6e4a8869908fe418594c11d39fef2e7d8202a0883e1e0eb33bccb50ba8b1f6a24e00135aacec18180c425b23298108f0290fcf1a20d8995ed644e6af52a29f3d7c5.m3u8%3Fs%3D7d5d%26id%3D7zzfvy&rid=mxsjkhqk-w0zg7t5h
+[PROXY][REQ] GET https://go.skym3u.dev/live/d0c6/33faac046489f768187b20f9ad054a34a24ecf8e4e293454eacf5777c578be244dc1b5a92ec9f47bb115fca6e4a8869908fe418594c11d39fef2e7d8202a0883e1e0eb33bccb50ba8b1f6a24e00135aacec18180c425b23298108f0290fcf1a20d8995ed644e6af52a29f3d7c5.m3u8?s=7d5d&id=7zzfvy
+Proxy upstream error: Error: Redirect was cancelled
+    at SimpleURLLoaderWrapper.<anonymous> (node:electron/js2c/browser_init:2:144615)
+    at SimpleURLLoaderWrapper.emit (node:events:509:28)
+[probe-current-media] Successfully attached proxy headers via rid: mxsjkhqk-w0zg7t5h
+[probe-current-media] Unwrapped proxy URL: https://go.skym3u.dev/live/d0c6/33faac046489f768187b20f9ad054a34a24ecf8e4e293454...
+[probe-current-media] Probing: https://go.skym3u.dev/live/d0c6/33faac046489f768187b20f9ad054a34a24ecf8e4e293454eacf5777c578be244dc1 (remote)
+[PROXY][REQ] GET https://go.skym3u.dev/live/d0c6/33faac046489f768187b20f9ad054a34a24ecf8e4e293454eacf5777c578be244dc1b5a92ec9f47bb115fca6e4a8869908fe418594c11d39fef2e7d8202a0883e1e0eb33bccb50ba8b1f6a24e00135aacec18180c425b23298108f0290fcf1a20d8995ed644e6af52a29f3d7c5.m3u8?s=7d5d&id=7zzfvy
+Proxy upstream error: Error: Redirect was cancelled
+    at SimpleURLLoaderWrapper.<anonymous> (node:electron/js2c/browser_init:2:144615)
+    at SimpleURLLoaderWrapper.emit (node:events:509:28)
+[PROXY][REQ] GET https://go.skym3u.dev/live/d0c6/33faac046489f768187b20f9ad054a34a24ecf8e4e293454eacf5777c578be244dc1b5a92ec9f47bb115fca6e4a8869908fe418594c11d39fef2e7d8202a0883e1e0eb33bccb50ba8b1f6a24e00135aacec18180c425b23298108f0290fcf1a20d8995ed644e6af52a29f3d7c5.m3u8?s=7d5d&id=7zzfvy
+Proxy upstream error: Error: Redirect was cancelled
+    at SimpleURLLoaderWrapper.<anonymous> (node:electron/js2c/browser_init:2:144615)
+    at SimpleURLLoaderWrapper.emit (node:events:509:28)
+[PROXY][RES] Status: 206
+  Content-Type: video/MP2T
+  Content-Length: 1551376
+  Content-Range: bytes 0-1551375/1551376
+[PROXY][RES][CHROMIUM] Status: 206
+  Content-Type: video/mp2t
+  Content-Length: 1551376
+[PROXY][RES] Status: 206
+  Content-Type: video/MP2T
+  Content-Length: 1269940
+  Content-Range: bytes 0-1269939/1269940
+[PROXY][RES][CHROMIUM] Status: 206
+  Content-Type: video/mp2t
+  Content-Length: 1269940
+[probe-current-media] ffprobe result streams count: 3
+[probe-current-media] Missing bitrate or result for HLS. Parsing manifest...
+[PROXY] Chromium error on manifest (Redirect was cancelled) – fetching via Node for rewrite: https://go.skym3u.dev/live/d0c6/33faac046489f768187b20f9ad054a34a24ecf8e4e293454eacf5777c578be244dc1b5a92ec9f47bb115fca6e4a8869908fe418594c11d39fef2e7d8202a0883e1e0eb33bccb50ba8b1f6a24e00135aacec18180c425b23298108f0290fcf1a20d8995ed644e6af52a29f3d7c5.m3u8?s=7d5d&id=7zzfvy
+[probe-current-media] HLS manifest parsed - updated codecs and bitrate: { videoCodec: 'h264', audioCodec: 'aac', bitrate: 1928000 }
+[stream-route-cache] Saved 67 entries to disk
+[PROXY][REQ] GET https://go.skym3u.dev/live/d0c6/33faac046489f768187b20f9ad054a34a24ecf8e4e293454eacf5777c578be244dc1b5a92ec9f47bb115fca6e4a8869908fe418594c11d39fef2e7d8202a0883e1e0eb33bccb50ba8b1f6a24e00135aacec18180c425b23298108f0290fcf1a20d8995ed644e6af52a29f3d7c5.m3u8?s=7d5d&id=7zzfvy
+Proxy upstream error: Error: Redirect was cancelled
+    at SimpleURLLoaderWrapper.<anonymous> (node:electron/js2c/browser_init:2:144615)
+    at SimpleURLLoaderWrapper.emit (node:events:509:28)
+[PROXY] Chromium error on manifest (Redirect was cancelled) – fetching via Node for rewrite: https://go.skym3u.dev/live/d0c6/33faac046489f768187b20f9ad054a34a24ecf8e4e293454eacf5777c578be244dc1b5a92ec9f47bb115fca6e4a8869908fe418594c11d39fef2e7d8202a0883e1e0eb33bccb50ba8b1f6a24e00135aacec18180c425b23298108f0290fcf1a20d8995ed644e6af52a29f3d7c5.m3u8?s=7d5d&id=7zzfvy
+[PROXY] Chromium error on manifest (Redirect was cancelled) – fetching via Node for rewrite: https://go.skym3u.dev/live/d0c6/33faac046489f768187b20f9ad054a34a24ecf8e4e293454eacf5777c578be244dc1b5a92ec9f47bb115fca6e4a8869908fe418594c11d39fef2e7d8202a0883e1e0eb33bccb50ba8b1f6a24e00135aacec18180c425b23298108f0290fcf1a20d8995ed644e6af52a29f3d7c5.m3u8?s=7d5d&id=7zzfvy
+[PROXY] Chromium error on manifest (Redirect was cancelled) – fetching via Node for rewrite: https://go.skym3u.dev/live/d0c6/33df2b67d0a6f2c43510b75ad56d5a3bb94077d5b562ea5b8e6075d860408c16f2a354a6913b0caf4857aae098d07dfbb989353e9c18dd8398aa60c2e0498d68ba001ac5b02b67a22f2382f3385d04875822c808f3955ab9fe759f88afb3a00bae566b361a62e65d01a129ed253fd205c20df42e46fb64.m3u8?s=7d5d&id=7zzfvy
+[PROXY][REQ][NODE] GET https://ls-station.github.io/promo-tv/stream/segment_000.ts
+[PROXY][RES][NODE] Status: 200
+  Content-Type: video/mp2t
+  Content-Length: 2365604
+[PROXY][REQ][NODE] GET https://ls-station.github.io/promo-tv/stream/segment_001.ts
+[PROXY][RES][NODE] Status: 200
+  Content-Type: video/mp2t
+  Content-Length: 2632564
+[PROXY][REQ][NODE] GET https://ls-station.github.io/promo-tv/stream/segment_002.ts
+[PROXY][RES][NODE] Status: 200
+  Content-Type: video/mp2t
+  Content-Length: 2559996
+[PROXY][REQ][NODE] GET https://ls-station.github.io/promo-tv/stream/segment_003.ts
+[PROXY][RES][NODE] Status: 200
+  Content-Type: video/mp2t
+  Content-Length: 2546460
+[PROXY][REQ][NODE] GET https://ls-station.github.io/promo-tv/stream/segment_004.ts
+[PROXY][RES][NODE] Status: 200
+  Content-Type: video/mp2t
+  Content-Length: 2424636
+[PROXY][REQ][NODE] GET https://ls-station.github.io/promo-tv/stream/segment_005.ts
+[PROXY][RES][NODE] Status: 200
+  Content-Type: video/mp2t
+  Content-Length: 2649484
+[PROXY][REQ][NODE] GET https://ls-station.github.io/promo-tv/stream/segment_006.ts
+[PROXY][RES][NODE] Status: 200
+  Content-Type: video/mp2t
+  Content-Length: 2632752
+[IPTV-HEADERS] None received from renderer
+[YTDLP] Aborting previous active yt-dlp extraction session due to new request
+[SMART-PROBE] Fast path for unambiguous media extension: https://go.skym3u.dev/live/d0c6/3335434e2dbc9d57931cc54ef804a16547ec76f21b0c05eea14a7db062f655f6b58ae49b992cdfb4099329dbeae1a3b1250b317de750c9d1a8b15ed1fc48ba79456834b11324a7b5c0ba84ae885d03d0de070be069a7766b20ad5d0f1a483cd2cc7e73b88a5dcec9bc9ad7535dab980053c4fd0b61.m3u8?s=7d5d&id=7zzfvy
+>>> PLAYING URL: http://127.0.0.1:18652/proxy?url=https%3A%2F%2Fgo.skym3u.dev%2Flive%2Fd0c6%2F3335434e2dbc9d57931cc54ef804a16547ec76f21b0c05eea14a7db062f655f6b58ae49b992cdfb4099329dbeae1a3b1250b317de750c9d1a8b15ed1fc48ba79456834b11324a7b5c0ba84ae885d03d0de070be069a7766b20ad5d0f1a483cd2cc7e73b88a5dcec9bc9ad7535dab980053c4fd0b61.m3u8%3Fs%3D7d5d%26id%3D7zzfvy&rid=mxsjl1r1-ee4ta6gl
+[PROXY] Client disconnected (seek). Destroying upstream socket: https://ls-station.github.io/promo-tv/stream/segment_006.ts
+[PROXY][REQ] GET https://go.skym3u.dev/live/d0c6/3335434e2dbc9d57931cc54ef804a16547ec76f21b0c05eea14a7db062f655f6b58ae49b992cdfb4099329dbeae1a3b1250b317de750c9d1a8b15ed1fc48ba79456834b11324a7b5c0ba84ae885d03d0de070be069a7766b20ad5d0f1a483cd2cc7e73b88a5dcec9bc9ad7535dab980053c4fd0b61.m3u8?s=7d5d&id=7zzfvy 
+Proxy upstream error: Error: Redirect was cancelled
+    at SimpleURLLoaderWrapper.<anonymous> (node:electron/js2c/browser_init:2:144615)
+    at SimpleURLLoaderWrapper.emit (node:events:509:28)
+[probe-current-media] Successfully attached proxy headers via rid: mxsjl1r1-ee4ta6gl
+[probe-current-media] Unwrapped proxy URL: https://go.skym3u.dev/live/d0c6/3335434e2dbc9d57931cc54ef804a16547ec76f21b0c05ee...
+[probe-current-media] Probing: https://go.skym3u.dev/live/d0c6/3335434e2dbc9d57931cc54ef804a16547ec76f21b0c05eea14a7db062f655f6b58a (remote)
+[PROXY][REQ] GET https://go.skym3u.dev/live/d0c6/3335434e2dbc9d57931cc54ef804a16547ec76f21b0c05eea14a7db062f655f6b58ae49b992cdfb4099329dbeae1a3b1250b317de750c9d1a8b15ed1fc48ba79456834b11324a7b5c0ba84ae885d03d0de070be069a7766b20ad5d0f1a483cd2cc7e73b88a5dcec9bc9ad7535dab980053c4fd0b61.m3u8?s=7d5d&id=7zzfvy 
+Proxy upstream error: Error: Redirect was cancelled
+    at SimpleURLLoaderWrapper.<anonymous> (node:electron/js2c/browser_init:2:144615)
+    at SimpleURLLoaderWrapper.emit (node:events:509:28)
+[PROXY][REQ] GET https://go.skym3u.dev/live/d0c6/3335434e2dbc9d57931cc54ef804a16547ec76f21b0c05eea14a7db062f655f6b58ae49b992cdfb4099329dbeae1a3b1250b317de750c9d1a8b15ed1fc48ba79456834b11324a7b5c0ba84ae885d03d0de070be069a7766b20ad5d0f1a483cd2cc7e73b88a5dcec9bc9ad7535dab980053c4fd0b61.m3u8?s=7d5d&id=7zzfvy 
+Proxy upstream error: Error: Redirect was cancelled
+    at SimpleURLLoaderWrapper.<anonymous> (node:electron/js2c/browser_init:2:144615)
+    at SimpleURLLoaderWrapper.emit (node:events:509:28)
+[probe-current-media] ffprobe result streams count: 2
+[PROXY][RES] Status: 206
+  Content-Type: video/MP2T
+  Content-Length: 1257344
+  Content-Range: bytes 0-1257343/1257344
+[PROXY][RES][CHROMIUM] Status: 206
+  Content-Type: video/mp2t
+  Content-Length: 1257344
+[PROXY][RES] Status: 206
+  Content-Type: video/MP2T
+  Content-Length: 1372588
+  Content-Range: bytes 0-1372587/1372588
+[PROXY][RES][CHROMIUM] Status: 206
+  Content-Type: video/mp2t
+  Content-Length: 1372588
+[PROXY][REQ] GET https://go.skym3u.dev/live/d0c6/3335434e2dbc9d57931cc54ef804a16547ec76f21b0c05eea14a7db062f655f6b58ae49b992cdfb4099329dbeae1a3b1250b317de750c9d1a8b15ed1fc48ba79456834b11324a7b5c0ba84ae885d03d0de070be069a7766b20ad5d0f1a483cd2cc7e73b88a5dcec9bc9ad7535dab980053c4fd0b61.m3u8?s=7d5d&id=7zzfvy 
+Proxy upstream error: Error: Redirect was cancelled
+    at SimpleURLLoaderWrapper.<anonymous> (node:electron/js2c/browser_init:2:144615)
+    at SimpleURLLoaderWrapper.emit (node:events:509:28)
+[PROXY] Chromium error on manifest (Redirect was cancelled) – fetching via Node for rewrite: https://go.skym3u.dev/live/d0c6/3335434e2dbc9d57931cc54ef804a16547ec76f21b0c05eea14a7db062f655f6b58ae49b992cdfb4099329dbeae1a3b1250b317de750c9d1a8b15ed1fc48ba79456834b11324a7b5c0ba84ae885d03d0de070be069a7766b20ad5d0f1a483cd2cc7e73b88a5dcec9bc9ad7535dab980053c4fd0b61.m3u8?s=7d5d&id=7zzfvy
+[PROXY] Chromium error on manifest (Redirect was cancelled) – fetching via Node for rewrite: https://go.skym3u.dev/live/d0c6/3335434e2dbc9d57931cc54ef804a16547ec76f21b0c05eea14a7db062f655f6b58ae49b992cdfb4099329dbeae1a3b1250b317de750c9d1a8b15ed1fc48ba79456834b11324a7b5c0ba84ae885d03d0de070be069a7766b20ad5d0f1a483cd2cc7e73b88a5dcec9bc9ad7535dab980053c4fd0b61.m3u8?s=7d5d&id=7zzfvy
+[PROXY][REQ][NODE] GET https://ls-station.github.io/promo-tv/stream/segment_000.ts
+[PROXY][RES][NODE] Status: 200
+  Content-Type: video/mp2t
+  Content-Length: 2365604
+[stream-route-cache] Saved 68 entries to disk
+[PROXY][REQ][NODE] GET https://ls-station.github.io/promo-tv/stream/segment_001.ts
+[PROXY][RES][NODE] Status: 200
+  Content-Type: video/mp2t
+  Content-Length: 2632564
+[PROXY][REQ][NODE] GET https://ls-station.github.io/promo-tv/stream/segment_002.ts
+[PROXY][RES][NODE] Status: 200
+  Content-Type: video/mp2t
+  Content-Length: 2559996
+[PROXY][REQ][NODE] GET https://ls-station.github.io/promo-tv/stream/segment_003.ts
+[PROXY][RES][NODE] Status: 200
+  Content-Type: video/mp2t
+  Content-Length: 2546460
+[PROXY][REQ][NODE] GET https://ls-station.github.io/promo-tv/stream/segment_004.ts
+[PROXY][RES][NODE] Status: 200
+  Content-Type: video/mp2t
+  Content-Length: 2424636
+[PROXY][REQ][NODE] GET https://ls-station.github.io/promo-tv/stream/segment_005.ts
+[PROXY][RES][NODE] Status: 200
+  Content-Type: video/mp2t
+  Content-Length: 2649484
+[IPTV-HEADERS] None received from renderer
+[YTDLP] Aborting previous active yt-dlp extraction session due to new request
+[SMART-PROBE] Fast path for unambiguous media extension: https://go.skym3u.dev/live/d0c6/33d1f5969063ff0a95184d5f569b7180f5239013e3d9b73eb3651f04c28bc7ad77a288dfaba10235a175bb2643669901e5594979b906da3565fc28c7f636c341469b6f486c276a87784e1fe3f12061fe7553f9e64465.m3u8?s=7d5d&id=7zzfvy
+>>> PLAYING URL: http://127.0.0.1:18652/proxy?url=https%3A%2F%2Fgo.skym3u.dev%2Flive%2Fd0c6%2F33d1f5969063ff0a95184d5f569b7180f5239013e3d9b73eb3651f04c28bc7ad77a288dfaba10235a175bb2643669901e5594979b906da3565fc28c7f636c341469b6f486c276a87784e1fe3f12061fe7553f9e64465.m3u8%3Fs%3D7d5d%26id%3D7zzfvy&rid=mxsjliww-1jrcbtr1
+[PROXY][REQ] GET https://go.skym3u.dev/live/d0c6/33d1f5969063ff0a95184d5f569b7180f5239013e3d9b73eb3651f04c28bc7ad77a288dfaba10235a175bb2643669901e5594979b906da3565fc28c7f636c341469b6f486c276a87784e1fe3f12061fe7553f9e64465.m3u8?s=7d5d&id=7zzfvy
+Proxy upstream error: Error: Redirect was cancelled
+    at SimpleURLLoaderWrapper.<anonymous> (node:electron/js2c/browser_init:2:144615)
+    at SimpleURLLoaderWrapper.emit (node:events:509:28)
+[probe-current-media] Successfully attached proxy headers via rid: mxsjliww-1jrcbtr1
+[probe-current-media] Unwrapped proxy URL: https://go.skym3u.dev/live/d0c6/33d1f5969063ff0a95184d5f569b7180f5239013e3d9b73e...
+[probe-current-media] Probing: https://go.skym3u.dev/live/d0c6/33d1f5969063ff0a95184d5f569b7180f5239013e3d9b73eb3651f04c28bc7ad77a2 (remote)
+[PROXY][REQ] GET https://go.skym3u.dev/live/d0c6/33d1f5969063ff0a95184d5f569b7180f5239013e3d9b73eb3651f04c28bc7ad77a288dfaba10235a175bb2643669901e5594979b906da3565fc28c7f636c341469b6f486c276a87784e1fe3f12061fe7553f9e64465.m3u8?s=7d5d&id=7zzfvy
+Proxy upstream error: Error: Redirect was cancelled
+    at SimpleURLLoaderWrapper.<anonymous> (node:electron/js2c/browser_init:2:144615)
+    at SimpleURLLoaderWrapper.emit (node:events:509:28)
+[PROXY][REQ] GET https://go.skym3u.dev/live/d0c6/33d1f5969063ff0a95184d5f569b7180f5239013e3d9b73eb3651f04c28bc7ad77a288dfaba10235a175bb2643669901e5594979b906da3565fc28c7f636c341469b6f486c276a87784e1fe3f12061fe7553f9e64465.m3u8?s=7d5d&id=7zzfvy
+Proxy upstream error: Error: Redirect was cancelled
+    at SimpleURLLoaderWrapper.<anonymous> (node:electron/js2c/browser_init:2:144615)
+    at SimpleURLLoaderWrapper.emit (node:events:509:28)
+[PROXY][REQ] GET https://go.skym3u.dev/live/d0c6/33d1f5969063ff0a95184d5f569b7180f5239013e3d9b73eb3651f04c28bc7ad77a288dfaba10235a175bb2643669901e5594979b906da3565fc28c7f636c341469b6f486c276a87784e1fe3f12061fe7553f9e64465.m3u8?s=7d5d&id=7zzfvy
+Proxy upstream error: Error: Redirect was cancelled
+    at SimpleURLLoaderWrapper.<anonymous> (node:electron/js2c/browser_init:2:144615)
+    at SimpleURLLoaderWrapper.emit (node:events:509:28)
+[PROXY] Chromium error on manifest (Redirect was cancelled) – fetching via Node for rewrite: https://go.skym3u.dev/live/d0c6/33d1f5969063ff0a95184d5f569b7180f5239013e3d9b73eb3651f04c28bc7ad77a288dfaba10235a175bb2643669901e5594979b906da3565fc28c7f636c341469b6f486c276a87784e1fe3f12061fe7553f9e64465.m3u8?s=7d5d&id=7zzfvy
+[PROXY] Chromium error on manifest (Redirect was cancelled) – fetching via Node for rewrite: https://go.skym3u.dev/live/d0c6/33d1f5969063ff0a95184d5f569b7180f5239013e3d9b73eb3651f04c28bc7ad77a288dfaba10235a175bb2643669901e5594979b906da3565fc28c7f636c341469b6f486c276a87784e1fe3f12061fe7553f9e64465.m3u8?s=7d5d&id=7zzfvy
+[PROXY][REQ][NODE] GET https://ls-station.github.io/promo-tv/stream/segment_000.ts
+[PROXY][RES][NODE] Status: 200
+  Content-Type: video/mp2t
+  Content-Length: 2365604
+[probe-current-media] ffprobe result streams count: 2
+[PROXY][RES] Status: 206
+  Content-Type: video/MP2T
+  Content-Length: 1185152
+  Content-Range: bytes 0-1185151/1185152
+[PROXY][RES][CHROMIUM] Status: 206
+  Content-Type: video/mp2t
+  Content-Length: 1185152
+[stream-probe] ffprobe TIMED OUT after 6000 ms. stderr: 
+[stream-probe] ffprobe exited with code null stderr: 
+[PROXY][REQ][NODE] GET https://ls-station.github.io/promo-tv/stream/segment_001.ts
+[PROXY][RES][NODE] Status: 200
+  Content-Type: video/mp2t
+  Content-Length: 2632564
+[stream-route-cache] Saved 69 entries to disk
+[PROXY][REQ][NODE] GET https://ls-station.github.io/promo-tv/stream/segment_002.ts
+[PROXY][RES][NODE] Status: 200
+  Content-Type: video/mp2t
+  Content-Length: 2559996
+[PROXY] Client disconnected (seek). Destroying upstream socket: https://ls-station.github.io/promo-tv/stream/segment_002.ts
+PS D:\Projects\Aether Media 0.0.1> npm run app
+
+> aether-media@0.0.1 app
+> npm run build && electron electron/aether-electron-main.cjs
+
+
+> aether-media@0.0.1 build
+> npm run build:ass && vite build && npm run build:adblock
+
+
+> aether-media@0.0.1 build:ass
+> node resources/scripts/sync-jassub-assets.js
+
+[JASSUB] Synced worker & WASM assets into resources/public/ass
+vite v7.2.4 building client environment for production...
+(node:12236) [DEP0205] DeprecationWarning: `module.register()` is deprecated. Use `module.registerHooks()` instead.
+(Use `node --trace-deprecation ...` to show where the warning was created)
+transforming (1) renderer\main.tsx
+/assets/tuba-logo-ads.png referenced in /assets/tuba-logo-ads.png didn't resolve at build time, it will remain unchanged to be resolved at runtime
+✓ 489 modules transformed.
+[plugin vite:singlefile] 
+
+[plugin vite:singlefile] Inlining: index-zY5p9o4H.js
+[plugin vite:singlefile] Inlining: style-DN9rp-Ej.css
+dist/worker-DDYKJb92.js     41.88 kB
+dist/fonts-DEEzRGWC.js      49.12 kB
+dist/index.html          8,052.47 kB │ gzip: 3,122.70 kB
+✓ built in 23.15s
+
+> aether-media@0.0.1 build:adblock
+> node resources/scripts/build-adblock-cache.js
+
+Reading bundled filters from: D:\Projects\Aether Media 0.0.1\resources\adblock\bundled-filters.txt
+Fetching latest uBO resources.json...
+Wrote merged AdGuard + uBO resources bundle: D:\Projects\Aether Media 0.0.1\resources\adblock\resources.json
+Parsing rules + scriptlets + redirects (this may take a few seconds)...
+Compiled resources=64, scriptlets=150
+Serializing engine...
+Writing binary engine to: D:\Projects\Aether Media 0.0.1\resources\adblock\pw-engine-v11.bin
+Successfully pre-compiled AdGuard-parity adblocker engine!
+
+[local-route-cache] Loaded 8 entries from C:\Users\arefi\AppData\Roaming\Electron\cache\local-route-cache.json
+Using Playwright browsers from: D:\Projects\Aether Media 0.0.1\ms-playwright
+Playwright-extra with stealth loaded
+Initial yt-dlp resolved path: C:\Users\arefi\AppData\Roaming\Electron\bin\yt-dlp.exe
+[stream-route-cache] Loaded 69 entries from disk (69 total, expired filtered)
+[AdBlock] Loaded engine from serialized cache (instant)
+[AdBlock] Enabled in Electron session
+[YT-DLP-MGR] Up to date: 2026.12.12
+[SYSTEM] Session and network cache cleared for fresh start (localStorage preserved)
+Media proxy started at: http://127.0.0.1:18652/proxy?url=
+[DRM] Electron components ready
+[SCRAPING] Options updated: { headless: false, stealth: true, adblock: true, timeout: 60 }
+[SYSTEM] Updated custom downloader proxy to: none
+[DOWNLOAD] Set max concurrent downloads to: 3
+[IPTV-HEADERS] None received from renderer
+[YTDLP] Aborting previous active yt-dlp extraction session due to new request
+[SMART-PROBE] Fast path for unambiguous media extension: https://go.skym3u.dev/live/d0c6/33501a4356ddb1cba00672268239050294d8026e0f90a3053607b0702891ed5304dd724d30866a16408fe7d4f8c338feffb78c263ec8100833759a018120f0545f303cd7e6880d358522fbc982c95b779a9fc2eeb63e8acca67611dc7ac5ef1ad1be9663cb83887b9263392446a4aa012840be00.m3u8?s=7d5d&id=7zzfvy
+>>> PLAYING URL: http://127.0.0.1:18652/proxy?url=https%3A%2F%2Fgo.skym3u.dev%2Flive%2Fd0c6%2F33501a4356ddb1cba00672268239050294d8026e0f90a3053607b0702891ed5304dd724d30866a16408fe7d4f8c338feffb78c263ec8100833759a018120f0545f303cd7e6880d358522fbc982c95b779a9fc2eeb63e8acca67611dc7ac5ef1ad1be9663cb83887b9263392446a4aa012840be00.m3u8%3Fs%3D7d5d%26id%3D7zzfvy&rid=mxsjo4g9-en4ujaic
+[PROXY][REQ] GET https://go.skym3u.dev/live/d0c6/33501a4356ddb1cba00672268239050294d8026e0f90a3053607b0702891ed5304dd724d30866a16408fe7d4f8c338feffb78c263ec8100833759a018120f0545f303cd7e6880d358522fbc982c95b779a9fc2eeb63e8acca67611dc7ac5ef1ad1be9663cb83887b9263392446a4aa012840be00.m3u8?s=7d5d&id=7zzfvy   
+Proxy upstream error: Error: Redirect was cancelled
+    at SimpleURLLoaderWrapper.<anonymous> (node:electron/js2c/browser_init:2:144615)
+    at SimpleURLLoaderWrapper.emit (node:events:509:28)
+[probe-current-media] Successfully attached proxy headers via rid: mxsjo4g9-en4ujaic
+[probe-current-media] Unwrapped proxy URL: https://go.skym3u.dev/live/d0c6/33501a4356ddb1cba00672268239050294d8026e0f90a305...
+[probe-current-media] Probing: https://go.skym3u.dev/live/d0c6/33501a4356ddb1cba00672268239050294d8026e0f90a3053607b0702891ed5304dd (remote)
+[PROXY][REQ] GET https://go.skym3u.dev/live/d0c6/33501a4356ddb1cba00672268239050294d8026e0f90a3053607b0702891ed5304dd724d30866a16408fe7d4f8c338feffb78c263ec8100833759a018120f0545f303cd7e6880d358522fbc982c95b779a9fc2eeb63e8acca67611dc7ac5ef1ad1be9663cb83887b9263392446a4aa012840be00.m3u8?s=7d5d&id=7zzfvy   
+Proxy upstream error: Error: Redirect was cancelled
+    at SimpleURLLoaderWrapper.<anonymous> (node:electron/js2c/browser_init:2:144615)
+    at SimpleURLLoaderWrapper.emit (node:events:509:28)
+[PROXY][REQ] GET https://go.skym3u.dev/live/d0c6/33501a4356ddb1cba00672268239050294d8026e0f90a3053607b0702891ed5304dd724d30866a16408fe7d4f8c338feffb78c263ec8100833759a018120f0545f303cd7e6880d358522fbc982c95b779a9fc2eeb63e8acca67611dc7ac5ef1ad1be9663cb83887b9263392446a4aa012840be00.m3u8?s=7d5d&id=7zzfvy   
+Proxy upstream error: Error: Redirect was cancelled
+    at SimpleURLLoaderWrapper.<anonymous> (node:electron/js2c/browser_init:2:144615)
+    at SimpleURLLoaderWrapper.emit (node:events:509:28)
+[PROXY][REQ] GET https://go.skym3u.dev/live/d0c6/33501a4356ddb1cba00672268239050294d8026e0f90a3053607b0702891ed5304dd724d30866a16408fe7d4f8c338feffb78c263ec8100833759a018120f0545f303cd7e6880d358522fbc982c95b779a9fc2eeb63e8acca67611dc7ac5ef1ad1be9663cb83887b9263392446a4aa012840be00.m3u8?s=7d5d&id=7zzfvy   
+Proxy upstream error: Error: Redirect was cancelled
+    at SimpleURLLoaderWrapper.<anonymous> (node:electron/js2c/browser_init:2:144615)
+    at SimpleURLLoaderWrapper.emit (node:events:509:28)
+[PROXY] Chromium error on manifest (Redirect was cancelled) – fetching via Node for rewrite: https://go.skym3u.dev/live/d0c6/33501a4356ddb1cba00672268239050294d8026e0f90a3053607b0702891ed5304dd724d30866a16408fe7d4f8c338feffb78c263ec8100833759a018120f0545f303cd7e6880d358522fbc982c95b779a9fc2eeb63e8acca67611dc7ac5ef1ad1be9663cb83887b9263392446a4aa012840be00.m3u8?s=7d5d&id=7zzfvy
+[PROXY][RES] Status: 206
+  Content-Type: video/MP2T
+  Content-Length: 543320
+  Content-Range: bytes 0-543319/543320
+[PROXY][RES][CHROMIUM] Status: 206
+  Content-Type: video/mp2t
+  Content-Length: 543320
+[probe-current-media] ffprobe result streams count: 2
+[PROXY][RES] Status: 206
+  Content-Type: video/MP2T
+  Content-Length: 444056
+  Content-Range: bytes 0-444055/444056
+[PROXY][RES][CHROMIUM] Status: 206
+  Content-Type: video/mp2t
+  Content-Length: 444056
+[PROXY] Chromium error on manifest (Redirect was cancelled) – fetching via Node for rewrite: https://go.skym3u.dev/live/d0c6/33501a4356ddb1cba00672268239050294d8026e0f90a3053607b0702891ed5304dd724d30866a16408fe7d4f8c338feffb78c263ec8100833759a018120f0545f303cd7e6880d358522fbc982c95b779a9fc2eeb63e8acca67611dc7ac5ef1ad1be9663cb83887b9263392446a4aa012840be00.m3u8?s=7d5d&id=7zzfvy
+[PROXY][REQ][NODE] GET https://ls-station.github.io/promo-tv/stream/segment_000.ts
+[PROXY][RES][NODE] Status: 200
+  Content-Type: video/mp2t
+  Content-Length: 2365604
+[stream-route-cache] Saved 70 entries to disk
+[PROXY][REQ][NODE] GET https://ls-station.github.io/promo-tv/stream/segment_001.ts
+[PROXY][RES][NODE] Status: 200
+  Content-Type: video/mp2t
+  Content-Length: 2632564
+[PROXY][REQ][NODE] GET https://ls-station.github.io/promo-tv/stream/segment_002.ts
+[PROXY][RES][NODE] Status: 200
+  Content-Type: video/mp2t
+  Content-Length: 2559996
+[IPTV-HEADERS] None received from renderer
+[YTDLP] Aborting previous active yt-dlp extraction session due to new request
+[SMART-PROBE] Fast path for unambiguous media extension: https://go.skym3u.dev/live/d0c6/3335434e2dbc9d57931cc54ef804a16547ec76f21b0c05eea14a7db062f655f6b58ae49b992cdfb4099329dbeae1a3b1250b317de750c9d1a8b15ed1fc48ba79456834b11324a7b5c0ba84ae885d03d0de070be069a7766b20ad5d0f1a483cd2cc7e73b88a5dcec9bc9ad7535dab980053c4fd0b61.m3u8?s=7d5d&id=7zzfvy
+>>> PLAYING URL: http://127.0.0.1:18652/proxy?url=https%3A%2F%2Fgo.skym3u.dev%2Flive%2Fd0c6%2F3335434e2dbc9d57931cc54ef804a16547ec76f21b0c05eea14a7db062f655f6b58ae49b992cdfb4099329dbeae1a3b1250b317de750c9d1a8b15ed1fc48ba79456834b11324a7b5c0ba84ae885d03d0de070be069a7766b20ad5d0f1a483cd2cc7e73b88a5dcec9bc9ad7535dab980053c4fd0b61.m3u8%3Fs%3D7d5d%26id%3D7zzfvy&rid=mxsjodek-l0m82c56
+[PROXY] Client disconnected (seek). Destroying upstream socket: https://ls-station.github.io/promo-tv/stream/segment_002.ts
+[PROXY][REQ] GET https://go.skym3u.dev/live/d0c6/3335434e2dbc9d57931cc54ef804a16547ec76f21b0c05eea14a7db062f655f6b58ae49b992cdfb4099329dbeae1a3b1250b317de750c9d1a8b15ed1fc48ba79456834b11324a7b5c0ba84ae885d03d0de070be069a7766b20ad5d0f1a483cd2cc7e73b88a5dcec9bc9ad7535dab980053c4fd0b61.m3u8?s=7d5d&id=7zzfvy 
+Proxy upstream error: Error: Redirect was cancelled
+    at SimpleURLLoaderWrapper.<anonymous> (node:electron/js2c/browser_init:2:144615)
+    at SimpleURLLoaderWrapper.emit (node:events:509:28)
+[probe-current-media] Cache HIT for: http://127.0.0.1:18652/proxy?url=https%3A%2F%2Fgo.skym3u.dev%2Flive%2Fd0c6%2F333
+[PROXY][REQ] GET https://go.skym3u.dev/live/d0c6/3335434e2dbc9d57931cc54ef804a16547ec76f21b0c05eea14a7db062f655f6b58ae49b992cdfb4099329dbeae1a3b1250b317de750c9d1a8b15ed1fc48ba79456834b11324a7b5c0ba84ae885d03d0de070be069a7766b20ad5d0f1a483cd2cc7e73b88a5dcec9bc9ad7535dab980053c4fd0b61.m3u8?s=7d5d&id=7zzfvy 
+Proxy upstream error: Error: Redirect was cancelled
+    at SimpleURLLoaderWrapper.<anonymous> (node:electron/js2c/browser_init:2:144615)
+    at SimpleURLLoaderWrapper.emit (node:events:509:28)
+[PROXY][REQ] GET https://go.skym3u.dev/live/d0c6/3335434e2dbc9d57931cc54ef804a16547ec76f21b0c05eea14a7db062f655f6b58ae49b992cdfb4099329dbeae1a3b1250b317de750c9d1a8b15ed1fc48ba79456834b11324a7b5c0ba84ae885d03d0de070be069a7766b20ad5d0f1a483cd2cc7e73b88a5dcec9bc9ad7535dab980053c4fd0b61.m3u8?s=7d5d&id=7zzfvy 
+Proxy upstream error: Error: Redirect was cancelled
+    at SimpleURLLoaderWrapper.<anonymous> (node:electron/js2c/browser_init:2:144615)
+    at SimpleURLLoaderWrapper.emit (node:events:509:28)
+[PROXY][REQ] GET https://go.skym3u.dev/live/d0c6/3335434e2dbc9d57931cc54ef804a16547ec76f21b0c05eea14a7db062f655f6b58ae49b992cdfb4099329dbeae1a3b1250b317de750c9d1a8b15ed1fc48ba79456834b11324a7b5c0ba84ae885d03d0de070be069a7766b20ad5d0f1a483cd2cc7e73b88a5dcec9bc9ad7535dab980053c4fd0b61.m3u8?s=7d5d&id=7zzfvy 
+Proxy upstream error: Error: Redirect was cancelled
+    at SimpleURLLoaderWrapper.<anonymous> (node:electron/js2c/browser_init:2:144615)
+    at SimpleURLLoaderWrapper.emit (node:events:509:28)
+[PROXY] Chromium error on manifest (Redirect was cancelled) – fetching via Node for rewrite: https://go.skym3u.dev/live/d0c6/3335434e2dbc9d57931cc54ef804a16547ec76f21b0c05eea14a7db062f655f6b58ae49b992cdfb4099329dbeae1a3b1250b317de750c9d1a8b15ed1fc48ba79456834b11324a7b5c0ba84ae885d03d0de070be069a7766b20ad5d0f1a483cd2cc7e73b88a5dcec9bc9ad7535dab980053c4fd0b61.m3u8?s=7d5d&id=7zzfvy
+[PROXY] Chromium error on manifest (Redirect was cancelled) – fetching via Node for rewrite: https://go.skym3u.dev/live/d0c6/3335434e2dbc9d57931cc54ef804a16547ec76f21b0c05eea14a7db062f655f6b58ae49b992cdfb4099329dbeae1a3b1250b317de750c9d1a8b15ed1fc48ba79456834b11324a7b5c0ba84ae885d03d0de070be069a7766b20ad5d0f1a483cd2cc7e73b88a5dcec9bc9ad7535dab980053c4fd0b61.m3u8?s=7d5d&id=7zzfvy
+[PROXY][REQ][NODE] GET https://ls-station.github.io/promo-tv/stream/segment_000.ts
+[PROXY][RES][NODE] Status: 200
+  Content-Type: video/mp2t
+  Content-Length: 2365604
+[PROXY][REQ][NODE] GET https://ls-station.github.io/promo-tv/stream/segment_001.ts
+[PROXY][RES][NODE] Status: 200
+  Content-Type: video/mp2t
+  Content-Length: 2632564
+[PROXY][REQ][NODE] GET https://ls-station.github.io/promo-tv/stream/segment_002.ts
+[PROXY][RES][NODE] Status: 200
+  Content-Type: video/mp2t
+  Content-Length: 2559996
+[IPTV-HEADERS] None received from renderer
+[YTDLP] Aborting previous active yt-dlp extraction session due to new request
+[SMART-PROBE] Fast path for unambiguous media extension: https://go.skym3u.dev/live/d0c6/33bc6878eea49e533a0c515c1cbe452b278ac056e6a2f292e3d0ab29de2821782b1586b82e2448ec9e40921aa0639494b6bd051545a76ab300e402bb.m3u8?s=7d5d&id=7zzfvy
+>>> PLAYING URL: http://127.0.0.1:18652/proxy?url=https%3A%2F%2Fgo.skym3u.dev%2Flive%2Fd0c6%2F33bc6878eea49e533a0c515c1cbe452b278ac056e6a2f292e3d0ab29de2821782b1586b82e2448ec9e40921aa0639494b6bd051545a76ab300e402bb.m3u8%3Fs%3D7d5d%26id%3D7zzfvy&rid=mxsjoned-i8nzk6n2
+[PROXY] Client disconnected (seek). Destroying upstream socket: https://ls-station.github.io/promo-tv/stream/segment_002.ts
+[PROXY][REQ] GET https://go.skym3u.dev/live/d0c6/33bc6878eea49e533a0c515c1cbe452b278ac056e6a2f292e3d0ab29de2821782b1586b82e2448ec9e40921aa0639494b6bd051545a76ab300e402bb.m3u8?s=7d5d&id=7zzfvy
+Proxy upstream error: Error: Redirect was cancelled
+    at SimpleURLLoaderWrapper.<anonymous> (node:electron/js2c/browser_init:2:144615)
+    at SimpleURLLoaderWrapper.emit (node:events:509:28)
+[probe-current-media] Successfully attached proxy headers via rid: mxsjoned-i8nzk6n2
+[probe-current-media] Unwrapped proxy URL: https://go.skym3u.dev/live/d0c6/33bc6878eea49e533a0c515c1cbe452b278ac056e6a2f292...
+[probe-current-media] Probing: https://go.skym3u.dev/live/d0c6/33bc6878eea49e533a0c515c1cbe452b278ac056e6a2f292e3d0ab29de2821782b15 (remote)
+[PROXY][REQ] GET https://go.skym3u.dev/live/d0c6/33bc6878eea49e533a0c515c1cbe452b278ac056e6a2f292e3d0ab29de2821782b1586b82e2448ec9e40921aa0639494b6bd051545a76ab300e402bb.m3u8?s=7d5d&id=7zzfvy
+Proxy upstream error: Error: Redirect was cancelled
+    at SimpleURLLoaderWrapper.<anonymous> (node:electron/js2c/browser_init:2:144615)
+    at SimpleURLLoaderWrapper.emit (node:events:509:28)
+[PROXY][REQ] GET https://go.skym3u.dev/live/d0c6/33bc6878eea49e533a0c515c1cbe452b278ac056e6a2f292e3d0ab29de2821782b1586b82e2448ec9e40921aa0639494b6bd051545a76ab300e402bb.m3u8?s=7d5d&id=7zzfvy
+Proxy upstream error: Error: Redirect was cancelled
+    at SimpleURLLoaderWrapper.<anonymous> (node:electron/js2c/browser_init:2:144615)
+    at SimpleURLLoaderWrapper.emit (node:events:509:28)
+[PROXY] Chromium error on manifest (Redirect was cancelled) – fetching via Node for rewrite: https://go.skym3u.dev/live/d0c6/33bc6878eea49e533a0c515c1cbe452b278ac056e6a2f292e3d0ab29de2821782b1586b82e2448ec9e40921aa0639494b6bd051545a76ab300e402bb.m3u8?s=7d5d&id=7zzfvy
+[stream-probe] ffprobe exited with code 1 stderr: [hls @ 000002752f5f6280] Error when loading first segment 'http://127.0.0.1:18652/segment_000.ts'
+http://127.0.0.1:18652/proxy?url=https%3A%2F%2Fgo.skym3u.dev%2Flive%2Fd0c6%2F33bc6878eea49e533a0c515c1cbe452b278ac056e6a2f292e3d0ab29de2821782b1586b82e2448ec9e40921aa0639494b6bd051545a76ab300e402bb.m3u8%3Fs%3D7d5d%26id%3D7zzfvy: Invalid data found when processing input
+
+[probe-current-media] ffprobe result streams count: 2
+[stream-route-cache] Saved 71 entries to disk
+[PROXY][REQ] GET https://go.skym3u.dev/live/d0c6/33bc6878eea49e533a0c515c1cbe452b278ac056e6a2f292e3d0ab29de2821782b1586b82e2448ec9e40921aa0639494b6bd051545a76ab300e402bb.m3u8?s=7d5d&id=7zzfvy
+Proxy upstream error: Error: Redirect was cancelled
+    at SimpleURLLoaderWrapper.<anonymous> (node:electron/js2c/browser_init:2:144615)
+    at SimpleURLLoaderWrapper.emit (node:events:509:28)
+[PROXY] Chromium error on manifest (Redirect was cancelled) – fetching via Node for rewrite: https://go.skym3u.dev/live/d0c6/33bc6878eea49e533a0c515c1cbe452b278ac056e6a2f292e3d0ab29de2821782b1586b82e2448ec9e40921aa0639494b6bd051545a76ab300e402bb.m3u8?s=7d5d&id=7zzfvy
+[PROXY] Chromium error on manifest (Redirect was cancelled) – fetching via Node for rewrite: https://go.skym3u.dev/live/d0c6/33bc6878eea49e533a0c515c1cbe452b278ac056e6a2f292e3d0ab29de2821782b1586b82e2448ec9e40921aa0639494b6bd051545a76ab300e402bb.m3u8?s=7d5d&id=7zzfvy
+[PROXY][REQ][NODE] GET https://ls-station.github.io/promo-tv/stream/segment_000.ts
+[PROXY][RES][NODE] Status: 200
+  Content-Type: video/mp2t
+  Content-Length: 2365604
+[PROXY][REQ][NODE] GET https://ls-station.github.io/promo-tv/stream/segment_001.ts
+[PROXY][RES][NODE] Status: 200
+  Content-Type: video/mp2t
+  Content-Length: 2632564
+[PROXY][REQ][NODE] GET https://ls-station.github.io/promo-tv/stream/segment_002.ts
+[PROXY][RES][NODE] Status: 200
+  Content-Type: video/mp2t
+  Content-Length: 2559996
+[PROXY] Client disconnected (seek). Destroying upstream socket: https://ls-station.github.io/promo-tv/stream/segment_002.ts
+PS D:\Projects\Aether Media 0.0.1> 

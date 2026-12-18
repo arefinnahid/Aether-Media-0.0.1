@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  ABR_BW_STORAGE_KEY,
+  DEFAULT_ABR_COLD_START_BPS,
   applyDrmModeToProxyUrl,
   buildLicenseProxyUrl,
   buildShakaConfig,
@@ -8,12 +10,19 @@ import {
   buildShakaQualityLevels,
   discoverShakaAudioTracks,
   discoverShakaTextTracks,
+  estimateInitialBandwidthBps,
   findMatchingShakaAudioTrack,
+  formatAutoQualityLabel,
+  isAutoQualityLabel,
+  isAutoQualitySelection,
   normalizeClearKeyLicenseResponse,
   pickHighestShakaVariant,
+  pickLowerShakaVariant,
   pickShakaVariantForAudio,
   pickShakaVariantForQuality,
+  savePersistedBandwidthEstimate,
   shakaVariantHasAudio,
+  updateEwmaBandwidthEstimate,
 } from './shaka-helpers.ts';
 import {
   detectFormat,
@@ -313,6 +322,108 @@ test('pickHighestShakaVariant enforces maxBandwidthBits cap and falls back to lo
   assert.equal(pickHighestShakaVariant(variants, 500_000)?.id, 1);
 });
 
+test('estimateInitialBandwidthBps adapts to persisted EWMA, staleness decay, constrained connections, and bandwidth caps', () => {
+  const createMemStorage = () => {
+    const map = new Map<string, string>();
+    return {
+      getItem: (k: string) => map.get(k) ?? null,
+      setItem: (k: string, v: string) => { map.set(k, v); },
+    };
+  };
 
+  // Cold start without storage or network hints uses safe 2 Mbps baseline (not 20 Mbps)
+  const cold = estimateInitialBandwidthBps({ storage: null, connection: null, bandwidthCapMbps: 0 });
+  assert.equal(cold, DEFAULT_ABR_COLD_START_BPS);
 
+  const storage = createMemStorage();
+  const now = 1_700_000_000_000;
+  savePersistedBandwidthEstimate(20_000_000, { storage, now });
 
+  // Fresh high-throughput history keeps strong startup estimate (85% safety margin)
+  const immediateFast = estimateInitialBandwidthBps({ storage, connection: null, now });
+  assert.equal(immediateFast, 17_000_000);
+  const freshFast = estimateInitialBandwidthBps({ storage, connection: null, now: now + 30_000 });
+  assert.ok(freshFast >= 16_900_000 && freshFast <= 17_000_000);
+
+  // Moving onto constrained 3G / saveData network overrides fast cached Wi-Fi history
+  const on3g = estimateInitialBandwidthBps({
+    storage,
+    connection: { effectiveType: '3g', downlink: 1.4 },
+    now: now + 30_000,
+  });
+  assert.ok(on3g <= 1_050_000, `Expected <= 1.05 Mbps on 3G hint, got ${on3g}`);
+
+  const withSaveData = estimateInitialBandwidthBps({
+    storage,
+    connection: { downlink: 10, saveData: true },
+    now: now + 30_000,
+  });
+  assert.ok(withSaveData <= 1_200_000);
+
+  // Stale (8h old) estimate decays cleanly back to cold-start baseline
+  const stale = estimateInitialBandwidthBps({
+    storage,
+    connection: null,
+    now: now + 8 * 60 * 60 * 1000,
+  });
+  assert.equal(stale, DEFAULT_ABR_COLD_START_BPS);
+
+  // Explicit user bandwidthCapMbps caps initial estimate
+  const capped = estimateInitialBandwidthBps({
+    storage,
+    connection: null,
+    now: now + 30_000,
+    bandwidthCapMbps: 4,
+  });
+  assert.equal(capped, 4_000_000);
+  assert.ok(storage.getItem(ABR_BW_STORAGE_KEY));
+});
+
+test('updateEwmaBandwidthEstimate filters cache hits and reacts faster to drops than spikes', () => {
+  // Small (<32KB) or instant (<40ms) responses are ignored
+  assert.equal(updateEwmaBandwidthEstimate(4_000_000, 90_000_000, { bytes: 4096, durationMs: 200 }), 4_000_000);
+  assert.equal(updateEwmaBandwidthEstimate(4_000_000, 90_000_000, { bytes: 500_000, durationMs: 10 }), 4_000_000);
+
+  // Bandwidth drop applies faster alpha (0.35): 4M -> 1M => 2.95M
+  const dropped = updateEwmaBandwidthEstimate(4_000_000, 1_000_000, { bytes: 256_000, durationMs: 2000 });
+  assert.equal(dropped, 2_950_000);
+
+  // Bandwidth spike applies conservative alpha (0.20): 4M -> 14M => 6.0M
+  const spiked = updateEwmaBandwidthEstimate(4_000_000, 14_000_000, { bytes: 1_500_000, durationMs: 850 });
+  assert.equal(spiked, 6_000_000);
+});
+
+test('buildShakaConfig enables stable ABR hysteresis, Auto helpers, and smooth variant step-down', () => {
+  const cfg = buildShakaConfig({
+    bufferTarget: 15,
+    bandwidthCapMbps: 0,
+    initialBandwidthEstimate: 1_500_000,
+  });
+  assert.equal(cfg.abr.enabled, true);
+  assert.equal(cfg.abr.defaultBandwidthEstimate, 1_500_000);
+  assert.equal(cfg.abr.useNetworkInformation, true);
+  assert.equal(cfg.abr.clearBufferSwitch, false);
+  assert.equal(cfg.abr.droppedFrames, true);
+  assert.ok(cfg.abr.bandwidthUpgradeTarget <= 0.75);
+  assert.ok(cfg.abr.bandwidthDowngradeTarget >= 0.9);
+  assert.equal(cfg.manifest.retryParameters.maxAttempts, 4);
+  assert.equal(cfg.manifest.retryParameters.timeout, 25000);
+
+  assert.equal(formatAutoQualityLabel(720), 'Auto (720p)');
+  assert.equal(formatAutoQualityLabel(0), 'Auto');
+  assert.equal(isAutoQualityLabel('Auto (1080p)'), true);
+  assert.equal(isAutoQualityLabel('1080p'), false);
+  assert.equal(isAutoQualitySelection('-1', 'Auto (720p)'), true);
+  assert.equal(isAutoQualitySelection('Auto', 'Auto'), true);
+  assert.equal(isAutoQualitySelection('7', '1080p'), false);
+
+  const variants = [
+    { id: 1, height: 360, bandwidth: 650_000, audioCodec: 'mp4a.40.2', language: 'en' },
+    { id: 2, height: 720, bandwidth: 2_200_000, audioCodec: 'mp4a.40.2', language: 'en' },
+    { id: 3, height: 720, bandwidth: 2_200_000, audioCodec: 'mp4a.40.2', language: 'es' },
+    { id: 4, height: 1080, bandwidth: 5_000_000, audioCodec: 'mp4a.40.2', language: 'en', active: true },
+  ];
+  const steppedDown = pickLowerShakaVariant(variants, variants[3]);
+  assert.equal(steppedDown?.id, 2);
+  assert.equal(pickLowerShakaVariant(variants, variants[0]), null);
+});

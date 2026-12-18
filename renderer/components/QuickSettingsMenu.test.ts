@@ -104,4 +104,22 @@ test("QuickSettingsMenu renders main pane and quality, speed, captions, and audi
   assert.match(audioHtml, /AAC/);
   assert.match(audioHtml, /Japanese/);
   assert.equal(audioHtml.includes("[AAC] Japanese"), false);
+
+  const autoQualityHtml = renderToStaticMarkup(
+    React.createElement(
+      QuickSettingsMenu,
+      makeQuickSettingsProps({
+        activeSubmenu: "quality",
+        quality: "Auto (720p)",
+        selectedQualityValueRef: { current: "-1" },
+        qualityOptions: [
+          { label: "Auto", value: "-1", format: "DASH" },
+          { label: "1080p", value: "1", format: "DASH" },
+          { label: "720p", value: "2", format: "DASH" },
+        ],
+      }),
+    ),
+  );
+  assert.match(autoQualityHtml, /Auto \(720p\)/);
+  assert.match(autoQualityHtml, /class="settings-item selected"[^>]*>.*?<span class="truncate">Auto<\/span>/);
 });

@@ -3,6 +3,7 @@ import type shaka from "shaka-player";
 import { getElectronApi } from "../electron-bridge";
 import { getHlsMuxIdentityKey } from "../playback-helpers";
 import { mapShakaCodecName } from "../utils/player-core-utils";
+import { isHlsLikeUrl } from "../utils/media-url-utils";
 
 export interface QualityOptionItem {
   label: string;
@@ -29,17 +30,19 @@ export function isDashManifestProbeUrl(urlToProbe: string): boolean {
 
 export function shouldSkipFfprobeForStream(
   urlToProbe: string,
-  options: { hasDrm?: boolean; isDash?: boolean } = {}
+  options: { hasDrm?: boolean; isDash?: boolean; isHls?: boolean; isShaka?: boolean } = {}
 ): boolean {
   if (!urlToProbe) return true;
   if (isM3uPlaylistProbeUrl(urlToProbe)) return true;
-  if (options.hasDrm || options.isDash) return true;
+  if (options.hasDrm || options.isDash || options.isHls || options.isShaka) return true;
   if (isDashManifestProbeUrl(urlToProbe)) return true;
+  if (isHlsLikeUrl(urlToProbe)) return true;
   return false;
 }
 
 export function extractShakaTrackSummary(
   player: Pick<shaka.Player, "getVariantTracks"> | null | undefined,
+  isHls?: boolean,
 ): {
   format: string | null;
   videoCodec: string | null;
@@ -60,7 +63,7 @@ export function extractShakaTrackSummary(
     const fps = Number(active.frameRate || 0) || null;
     const resolution = active.height ? `${active.height}p` : null;
     return {
-      format: "DASH",
+      format: isHls ? "HLS" : "DASH",
       videoCodec,
       audioCodec,
       bitrate,
@@ -183,7 +186,8 @@ export function useMediaProbe({
   const [shakaStats, setShakaStats] = useState<any>(null);
 
   const syncMetadataFromShaka = useCallback(() => {
-    const summary = extractShakaTrackSummary(shakaRef.current);
+    const isHls = isHlsLikeUrl(videoSrc);
+    const summary = extractShakaTrackSummary(shakaRef.current, isHls);
     if (!summary) return false;
     if (summary.format) setStreamFormat(prev => prev || summary.format);
     if (summary.videoCodec) setStreamVideoCodec(summary.videoCodec);
@@ -191,15 +195,17 @@ export function useMediaProbe({
     if (summary.bitrate) setStreamBitrate(summary.bitrate);
     if (summary.fps) setStreamFps(summary.fps);
     return true;
-  }, [shakaRef]);
+  }, [shakaRef, videoSrc]);
 
   const probeCurrentMedia = useCallback(async () => {
     const urlToProbe = videoSrc;
+    const isHls = isHlsLikeUrl(urlToProbe);
+    const isShakaActive = activeEngineRef?.current === "shaka";
     const hasDrm = Boolean(
       (streamDrmKeysRef?.current && Object.keys(streamDrmKeysRef.current).length > 0) ||
       (streamDrmConfigRef?.current && streamDrmConfigRef.current.scheme && streamDrmConfigRef.current.scheme !== "none")
     );
-    const skipProbe = shouldSkipFfprobeForStream(urlToProbe, { hasDrm });
+    const skipProbe = shouldSkipFfprobeForStream(urlToProbe, { hasDrm, isHls, isShaka: isShakaActive });
 
     console.log('[probeCurrentMedia] Started. urlToProbe:', urlToProbe, 'isProbingRef:', isProbingRef.current);
     if (!urlToProbe) {
@@ -207,7 +213,7 @@ export function useMediaProbe({
       return;
     }
     if (skipProbe) {
-      console.log('[probeCurrentMedia] Skipped ffprobe for DASH/DRM/playlist stream — using Shaka metadata instead.');
+      console.log('[probeCurrentMedia] Skipped ffprobe for HLS/DASH/DRM/Shaka stream — using Shaka metadata instead.');
       syncMetadataFromShaka();
       return;
     }
@@ -243,18 +249,29 @@ export function useMediaProbe({
 
             setQualityOptions(prev => replaceSourceQualityLabel(prev, result.resolution));
             setQuality(prev => prev === 'Source' ? result.resolution : prev);
-          } else if (
-            selectedQualityValueRef.current === "undefined" ||
-            selectedQualityValueRef.current === "Default" ||
-            selectedQualityValueRef.current === "Auto" ||
-            selectedQualityValueRef.current !== result.resolution
-          ) {
-            console.log(`[probeCurrentMedia] Updating quality from ${selectedQualityValueRef.current} to ${result.resolution}`);
-            selectedQualityValueRef.current = result.resolution;
-            currentQualityLabelRef.current = result.resolution;
-            setQuality(result.resolution);
+          } else {
+            const isCurrentlyAuto =
+              selectedQualityValueRef.current === "Auto" ||
+              selectedQualityValueRef.current === "Default" ||
+              selectedQualityValueRef.current === "-1";
 
-            setQualityOptions(prev => mergeProbeQualityOptions(prev, result.resolution, videoSrc, result.format));
+            if (isCurrentlyAuto) {
+              setQualityOptions(prev => replaceSourceQualityLabel(prev, result.resolution));
+              setQuality(prev => {
+                if (prev === 'Source' || prev === 'Default') return `Auto (${result.resolution})`;
+                return prev;
+              });
+            } else if (
+              selectedQualityValueRef.current === "undefined" ||
+              selectedQualityValueRef.current !== result.resolution
+            ) {
+              console.log(`[probeCurrentMedia] Updating quality from ${selectedQualityValueRef.current} to ${result.resolution}`);
+              selectedQualityValueRef.current = result.resolution;
+              currentQualityLabelRef.current = result.resolution;
+              setQuality(result.resolution);
+
+              setQualityOptions(prev => mergeProbeQualityOptions(prev, result.resolution, videoSrc, result.format));
+            }
           }
         }
 

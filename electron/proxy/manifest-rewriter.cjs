@@ -17,6 +17,75 @@ const stripUnsafeResponseHeaders = (headers) => {
   stripHeaderCaseInsensitive(headers, 'Content-Disposition');
 };
 
+const normalizeMimeType = (contentType) =>
+  String(contentType || '').toLowerCase().split(';')[0].trim();
+
+const isPlaylistMimeType = (contentType) => {
+  const mime = normalizeMimeType(contentType);
+  return mime.includes('mpegurl') || mime === 'audio/x-scpls' || mime === 'application/dash+xml';
+};
+
+const isBinaryMediaMimeType = (contentType) => {
+  const mime = normalizeMimeType(contentType);
+  if (!mime) return false;
+  if (mime.startsWith('video/')) return true;
+  if (mime.startsWith('audio/') && !mime.includes('mpegurl') && !mime.includes('m3u')) return true;
+  if (mime.startsWith('image/')) return true;
+  return false;
+};
+
+const isGenericBinaryMimeType = (contentType) => {
+  const mime = normalizeMimeType(contentType);
+  return mime === 'application/octet-stream' || mime === 'binary/octet-stream';
+};
+
+const bufferHasBinaryControlBytes = (buf) => {
+  if (!buf || buf.length === 0) return false;
+  const len = Math.min(buf.length, 512);
+  for (let i = 0; i < len; i++) {
+    const b = buf[i];
+    if (b === 0x00 || b < 0x09 || b === 0x0b || b === 0x0c || (b >= 0x0e && b <= 0x1f)) {
+      return true;
+    }
+  }
+  return false;
+};
+
+const isLikelyHlsManifestBuffer = (buf) => {
+  if (!buf || buf.length === 0) return false;
+  const head = buf.subarray(0, Math.min(buf.length, 2048));
+  if (bufferHasBinaryControlBytes(head)) return false;
+  const textHead = head.toString('utf8').replace(/^\uFEFF/, '').trimStart();
+  if (!textHead) return false;
+  if (/^#EXTM3U\b/i.test(textHead)) return true;
+  if (/^#EXT-X-/im.test(textHead) || /^#EXTINF:/im.test(textHead)) return true;
+  return false;
+};
+
+const isLikelyDashManifestBuffer = (buf) => {
+  if (!buf || buf.length === 0) return false;
+  const head = buf.subarray(0, Math.min(buf.length, 2048));
+  if (bufferHasBinaryControlBytes(head)) return false;
+  const textHead = head.toString('utf8').replace(/^\uFEFF/, '').trimStart();
+  if (!textHead) return false;
+  return /^<\?xml\b/i.test(textHead) || /^<MPD[\s>]/i.test(textHead) || /<MPD[\s>]/i.test(textHead);
+};
+
+const isLikelyPlaylistTextBuffer = (buf, contentTypeOrPath = '') => {
+  if (!buf || buf.length === 0) return false;
+  if (isLikelyHlsManifestBuffer(buf) || isLikelyDashManifestBuffer(buf)) return true;
+  const head = buf.subarray(0, Math.min(buf.length, 2048));
+  if (bufferHasBinaryControlBytes(head)) return false;
+  const hint = String(contentTypeOrPath || '').toLowerCase();
+  if (isBinaryMediaMimeType(hint)) return false;
+  const text = head.toString('utf8').replace(/^\uFEFF/, '').trimStart();
+  if (!text || text.includes('\uFFFD')) return false;
+  if (isPlaylistMimeType(hint) || /\.m3u8?(?:\?|$)/i.test(hint)) {
+    return /^https?:\/\/[^\s]+/im.test(text);
+  }
+  return false;
+};
+
 const getMediaContentType = (filePath) => {
   const lower = String(filePath || '').toLowerCase();
   if (lower.endsWith('.m3u8')) return 'application/vnd.apple.mpegurl';
@@ -362,6 +431,7 @@ function rewriteDashManifest(manifestText, baseUrl, proxyBase, requestId, option
  */
 function sniffMediaType(buf) {
   if (!buf || buf.length < 4) return null;
+  if (isLikelyHlsManifestBuffer(buf) || isLikelyDashManifestBuffer(buf)) return null;
 
   // MPEG-TS detection
   for (let i = 0; i < Math.min(10, buf.length); i++) {
@@ -545,6 +615,14 @@ function createLocalPlaylistHelpers({ getMediaServerOrigin, pathAccessGuard }) {
 module.exports = {
   stripHeaderCaseInsensitive,
   stripUnsafeResponseHeaders,
+  normalizeMimeType,
+  isPlaylistMimeType,
+  isBinaryMediaMimeType,
+  isGenericBinaryMimeType,
+  bufferHasBinaryControlBytes,
+  isLikelyHlsManifestBuffer,
+  isLikelyDashManifestBuffer,
+  isLikelyPlaylistTextBuffer,
   getMediaContentType,
   buildManifestProxyUrl,
   rewriteM3u8ForProxy,

@@ -199,7 +199,8 @@ function runFfprobe(url, options = {}) {
     ];
 
     if (isHttp && ua) {
-      let headerStr = `User-Agent: ${ua}\r\nReferer: ${referer}\r\n`;
+      let headerStr = `User-Agent: ${ua}\r\n`;
+      if (referer) headerStr += `Referer: ${referer}\r\n`;
       if (cookie) headerStr += `Cookie: ${cookie}\r\n`;
       args.push('-headers', headerStr);
     }

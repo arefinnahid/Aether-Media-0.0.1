@@ -721,18 +721,18 @@ module.exports = function createGoogleVideosModule(deps) {
       null;
 
     const startupSelected =
-      pickBestCandidate(smoothMuxed.filter((entry) => entry.height === 1080)) ||
-      pickBestCandidate(preferredMuxed.filter((entry) => entry.height === 1080)) ||
-      pickBestCandidate(smoothPlaybackFriendly.filter((entry) => entry.height === 1080)) ||
-      pickBestCandidate(preferredPlaybackFriendly.filter((entry) => entry.height === 1080)) ||
-      pickBestCandidate(smoothPreferred.filter((entry) => entry.height === 1080)) ||
-      pickBestCandidate(qualities.filter((entry) => entry.height === 1080)) ||
       pickBestCandidate(smoothMuxed.filter((entry) => entry.height === 720)) ||
       pickBestCandidate(preferredMuxed.filter((entry) => entry.height === 720)) ||
       pickBestCandidate(smoothPlaybackFriendly.filter((entry) => entry.height === 720)) ||
       pickBestCandidate(preferredPlaybackFriendly.filter((entry) => entry.height === 720)) ||
-      pickBestCandidate(smoothMuxed.filter((entry) => entry.height >= 480 && entry.height < 1080)) ||
-      pickBestCandidate(preferredMuxed.filter((entry) => entry.height >= 480 && entry.height < 1080)) ||
+      pickBestCandidate(qualities.filter((entry) => entry.height === 720)) ||
+      pickBestCandidate(smoothMuxed.filter((entry) => entry.height >= 480 && entry.height < 720)) ||
+      pickBestCandidate(preferredMuxed.filter((entry) => entry.height >= 480 && entry.height < 720)) ||
+      pickBestCandidate(smoothPlaybackFriendly.filter((entry) => entry.height >= 480 && entry.height < 720)) ||
+      pickBestCandidate(smoothMuxed.filter((entry) => entry.height === 1080)) ||
+      pickBestCandidate(preferredMuxed.filter((entry) => entry.height === 1080)) ||
+      pickBestCandidate(smoothPlaybackFriendly.filter((entry) => entry.height === 1080)) ||
+      pickBestCandidate(preferredPlaybackFriendly.filter((entry) => entry.height === 1080)) ||
       selected ||
       null;
 
@@ -740,7 +740,7 @@ module.exports = function createGoogleVideosModule(deps) {
       if (dashManifestUrl) {
         return {
           id: 'youtube-dash-manifest',
-          label: selected?.label || (selected?.height ? `${selected.height}p` : 'Auto'),
+          label: 'Auto',
           height: selected?.height || 1080,
           fps: selected?.fps || 0,
           url: dashManifestUrl,
@@ -762,7 +762,7 @@ module.exports = function createGoogleVideosModule(deps) {
       if (hlsManifestUrl) {
         return {
           id: 'youtube-hls-manifest',
-          label: selected?.label || (selected?.height ? `${selected.height}p` : 'Auto'),
+          label: 'Auto',
           height: selected?.height || 1080,
           fps: selected?.fps || 0,
           url: hlsManifestUrl,

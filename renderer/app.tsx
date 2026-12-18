@@ -65,6 +65,8 @@ import {
 } from "./playback-helpers";
 import {
   buildShakaQualityLevels,
+  formatAutoQualityLabel,
+  isAutoQualitySelection,
   pickHighestShakaVariant,
   pickShakaVariantForAudio,
   pickShakaVariantForQuality,
@@ -519,6 +521,7 @@ export default function App() {
     isProbing,
     shakaStats,
     probeCurrentMedia,
+    syncMetadataFromShaka,
   } = useMediaProbe({
     videoSrc,
     isDemuxedLocalFile,
@@ -1164,6 +1167,9 @@ export default function App() {
         assInstanceRef.current.timeOffset = -safeStart + subtitleDelayRef.current;
       }
     },
+    onVariantChanged: () => {
+      syncMetadataFromShaka();
+    },
   });
 
   const handleMinimize = () => {
@@ -1395,6 +1401,8 @@ export default function App() {
     animeAudioTrackMapRef.current = {};
     preserveAudioTracksRef.current = false;
     userManualAudioSelectionRef.current = false;
+    selectedQualityValueRef.current = "Auto";
+    currentQualityLabelRef.current = "Auto";
     setAvailableAudioTracks([]);
     setAudioTrack("Default");
     setSelectedAudioTrackId("default");
@@ -2031,6 +2039,8 @@ export default function App() {
     if (!directSource) {
       setIsYoutubeStream(isYouTubeUrl);
       isYoutubeStreamRef.current = isYouTubeUrl;
+      selectedQualityValueRef.current = "Auto";
+      currentQualityLabelRef.current = "Auto";
       setQuality("Auto");
       setFormat("UND");
       setQualityOptions([{ label: "Auto", value: "Auto" }]);
@@ -2119,6 +2129,8 @@ export default function App() {
       if ((isDrivePlaybackLike(trimmedUrl) || isDirectManifestSource) && electron) {
         setIsYoutubeStream(false);
         isYoutubeStreamRef.current = false;
+        selectedQualityValueRef.current = "Auto";
+        currentQualityLabelRef.current = "Auto";
         setQuality("Auto");
         setFormat("UND");
         setQualityOptions([{ label: "Auto", value: "Auto" }]);
@@ -2150,6 +2162,8 @@ export default function App() {
 
       setIsYoutubeStream(false);
       isYoutubeStreamRef.current = false;
+      selectedQualityValueRef.current = "Auto";
+      currentQualityLabelRef.current = "Auto";
       setQuality("Auto");
       setFormat("UND");
       setQualityOptions([{ label: "Auto", value: "Auto" }]);
@@ -2665,6 +2679,22 @@ export default function App() {
         const lang = (matchedTrack as any).language || 'und';
         const role = ((matchedTrack as any).audioRoles || [])[0] || '';
         const channelsCount = (matchedTrack as any).channelsCount || 0;
+        const wasAutoMode = isAutoQualitySelection(selectedQualityValueRef.current, currentQualityLabelRef.current);
+        if (typeof player.configure === 'function') {
+          const prefAudioList: any[] = [];
+          if (lang && lang !== 'und') {
+            prefAudioList.push({
+              language: lang,
+              ...(role ? { role } : {}),
+              ...(channelsCount > 0 ? { channelCount: channelsCount } : {}),
+            });
+          }
+          prefAudioList.push({ codec: 'mp4a' }, { codec: 'opus' }, { codec: 'ec-3' }, { codec: 'ac-3' });
+          player.configure({
+            preferredAudio: prefAudioList,
+            abr: { enabled: wasAutoMode },
+          });
+        }
         const allVariants = typeof player.getVariantTracks === 'function' ? (player.getVariantTracks() || []) : [];
         const targetVariant = pickShakaVariantForAudio(allVariants, {
           audioId: (matchedTrack as any).audioId,
@@ -2693,7 +2723,7 @@ export default function App() {
             player.selectAudioLanguage(lang);
           }
         }
-        console.log('[SHAKA-AUDIO] Switched to audio language:', lang, 'role:', role, 'channels:', channelsCount, 'variantId:', targetVariant?.id ?? null, 'track:', matchedTrack.title);
+        console.log('[SHAKA-AUDIO] Switched to audio language:', lang, 'role:', role, 'channels:', channelsCount, 'variantId:', targetVariant?.id ?? null, 'abr:', wasAutoMode, 'track:', matchedTrack.title);
       } catch (e) {
         console.warn('[SHAKA-AUDIO] Failed to switch audio track:', e);
       }
@@ -2869,7 +2899,19 @@ export default function App() {
         if (shakaRef.current) {
           if (value === '-1') {
             // Auto ABR
-            shakaRef.current.configure({ abr: { enabled: true } });
+            const capMbps = clampBandwidthCapMbps(localStorage.getItem('pref_bandwidthCap'));
+            const capBits = capMbps > 0 ? capMbps * 1_000_000 : Infinity;
+            shakaRef.current.configure({
+              abr: {
+                enabled: true,
+                switchInterval: 4,
+                bandwidthUpgradeTarget: 0.72,
+                restrictions: { maxBandwidth: capBits },
+              },
+            });
+            currentQualityLabelRef.current = 'Auto';
+            const activeTrack = shakaRef.current.getVariantTracks?.().find((t: any) => t?.active) || null;
+            setQuality(formatAutoQualityLabel(activeTrack?.height));
           } else {
             // Manual quality selection
             shakaRef.current.configure({ abr: { enabled: false } });
@@ -2878,8 +2920,9 @@ export default function App() {
             if (targetTrack) {
               shakaRef.current.selectVariantTrack(targetTrack, /* clearBuffer */ false);
             }
+            currentQualityLabelRef.current = cleanQualityLabel(label);
+            setQuality(label);
           }
-          setQuality(label);
         }
         return;
       }
@@ -2953,14 +2996,27 @@ export default function App() {
 
       if (isNativeDashLevel || canSwitchViaActiveShaka) {
         if (activeShaka) {
-          currentQualityLabelRef.current = cleanQualityLabel(label);
-          const isAutoChoice = value === '-1' || !!(selectedOption as any).isMasterAuto || /^Auto\b/i.test(cleanQualityLabel(label));
+          const cleaned = cleanQualityLabel(label);
+          const isAutoChoice = value === '-1' || !!(selectedOption as any).isMasterAuto || /^Auto\b/i.test(cleaned);
           if (isAutoChoice) {
             console.log('[SHAKA-QUALITY] Setting ABR to auto');
-            activeShaka.configure({ abr: { enabled: true } });
+            const capMbps = clampBandwidthCapMbps(localStorage.getItem('pref_bandwidthCap'));
+            const capBits = capMbps > 0 ? capMbps * 1_000_000 : Infinity;
+            activeShaka.configure({
+              abr: {
+                enabled: true,
+                switchInterval: 4,
+                bandwidthUpgradeTarget: 0.72,
+                restrictions: { maxBandwidth: capBits },
+              },
+            });
             selectedQualityValueRef.current = isNativeDashLevel ? '-1' : value;
+            currentQualityLabelRef.current = 'Auto';
+            const activeTrack = shakaTracks.find((t: any) => t?.active) || null;
+            setQuality(formatAutoQualityLabel(activeTrack?.height));
           } else {
             console.log('[SHAKA-QUALITY] Setting manual quality, track id:', value, 'height:', wantedHeight);
+            currentQualityLabelRef.current = cleaned;
             activeShaka.configure({ abr: { enabled: false } });
             const activeTrack = shakaTracks.find((t: any) => t?.active) || null;
             const targetTrack = pickShakaVariantForQuality(shakaTracks, {
@@ -2972,8 +3028,8 @@ export default function App() {
               activeShaka.selectVariantTrack(targetTrack, /* clearBuffer */ true);
               selectedQualityValueRef.current = isNativeDashLevel ? String(targetTrack.id) : value;
             }
+            setQuality(label);
           }
-          setQuality(label);
         }
         return;
       }
@@ -3309,7 +3365,7 @@ export default function App() {
         const capBits = mbps > 0 ? mbps * 1_000_000 : Infinity;
         const shakaInst = shakaRef.current;
         if (shakaInst) {
-          const isAutoMode = selectedQualityValueRef.current === '-1' || selectedQualityValueRef.current === 'Auto';
+          const isAutoMode = isAutoQualitySelection(selectedQualityValueRef.current, currentQualityLabelRef.current);
           shakaInst.configure({
             abr: { enabled: isAutoMode, restrictions: { maxBandwidth: capBits } }
           });
@@ -6847,16 +6903,23 @@ export default function App() {
                 type="button"
                 onClick={async () => {
                   const electron = getElectronApi();
+                  const retryUrl = loadedUrlInputRef.current || activeOnlineUrlRef.current || tlsCertPrompt.url;
                   if (electron?.ipcRenderer?.invoke) {
                     await electron.ipcRenderer.invoke("tls:allow-host", {
                       host: tlsCertPrompt.host,
                       url: tlsCertPrompt.url,
                       fingerprint: tlsCertPrompt.fingerprint ?? null,
                     });
+                    if (videoSrcRef.current) {
+                      await electron.ipcRenderer.invoke("invalidate-stream-route", videoSrcRef.current).catch(() => { });
+                    }
+                    if (retryUrl) {
+                      await electron.ipcRenderer.invoke("invalidate-stream-route", retryUrl).catch(() => { });
+                    }
                   }
-                  const retryUrl = tlsCertPrompt.url;
+                  const fromPlaylist = Boolean(plPlayingEntryIdRef.current);
                   setTlsCertPrompt(null);
-                  if (retryUrl) void handleLoadUrl(retryUrl);
+                  if (retryUrl) void handleLoadUrl(retryUrl, undefined, undefined, fromPlaylist);
                 }}
                 className="shrink-0 rounded-lg bg-amber-500/20 px-2.5 py-1 font-medium text-amber-200 transition hover:bg-amber-500/35"
               >

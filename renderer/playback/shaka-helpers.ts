@@ -42,6 +42,238 @@ export interface BuildShakaConfigOptions {
   bandwidthCapMbps: number;
   drmKeys?: Record<string, string> | null;
   drmConfig?: DrmSessionConfig | null;
+  initialBandwidthEstimate?: number;
+}
+
+export interface NetworkConnectionLike {
+  downlink?: number;
+  effectiveType?: string;
+  saveData?: boolean;
+}
+
+export interface PersistedBandwidthEstimate {
+  bps: number;
+  updatedAt: number;
+}
+
+export const ABR_BW_STORAGE_KEY = "aether_abr_bw_estimate";
+export const DEFAULT_ABR_COLD_START_BPS = 2_000_000;
+export const MIN_ABR_ESTIMATE_BPS = 250_000;
+export const MAX_ABR_ESTIMATE_BPS = 25_000_000;
+const ABR_EWMA_STALE_MS = 6 * 60 * 60 * 1000;
+
+export function getBrowserStorage(): Pick<Storage, "getItem" | "setItem"> | null {
+  try {
+    if (typeof globalThis !== "undefined" && "localStorage" in globalThis && globalThis.localStorage) {
+      return globalThis.localStorage;
+    }
+  } catch { }
+  return null;
+}
+
+export function getBrowserNetworkConnection(): NetworkConnectionLike | null {
+  try {
+    const nav = typeof globalThis !== "undefined" ? (globalThis as any).navigator : undefined;
+    const conn = nav?.connection || nav?.mozConnection || nav?.webkitConnection;
+    if (conn && typeof conn === "object") {
+      return {
+        downlink: typeof conn.downlink === "number" ? conn.downlink : undefined,
+        effectiveType: typeof conn.effectiveType === "string" ? conn.effectiveType : undefined,
+        saveData: typeof conn.saveData === "boolean" ? conn.saveData : undefined,
+      };
+    }
+  } catch { }
+  return null;
+}
+
+export function getNetworkConnectionHintBps(connection?: NetworkConnectionLike | null): number | null {
+  if (!connection) return null;
+
+  let hint: number | null = null;
+  const eff = String(connection.effectiveType || "").toLowerCase();
+  if (eff === "slow-2g") hint = 200_000;
+  else if (eff === "2g") hint = 400_000;
+  else if (eff === "3g") hint = 1_200_000;
+  else if (eff === "4g") hint = 5_000_000;
+
+  if (typeof connection.downlink === "number" && Number.isFinite(connection.downlink) && connection.downlink > 0) {
+    const safeDownlinkBps = Math.round(connection.downlink * 1_000_000 * 0.75);
+    hint = hint !== null ? Math.min(hint, safeDownlinkBps) : safeDownlinkBps;
+  }
+
+  if (connection.saveData) {
+    hint = hint !== null ? Math.min(hint, 1_200_000) : 1_200_000;
+  }
+
+  if (hint === null) return null;
+  return Math.max(MIN_ABR_ESTIMATE_BPS, Math.min(MAX_ABR_ESTIMATE_BPS, hint));
+}
+
+export function loadPersistedBandwidthEstimate(
+  storage: Pick<Storage, "getItem"> | null = getBrowserStorage()
+): PersistedBandwidthEstimate | null {
+  if (!storage) return null;
+  try {
+    const raw = storage.getItem(ABR_BW_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    const bps = Number(parsed?.bps);
+    const updatedAt = Number(parsed?.updatedAt);
+    if (!Number.isFinite(bps) || bps <= 0 || !Number.isFinite(updatedAt) || updatedAt <= 0) {
+      return null;
+    }
+    return { bps, updatedAt };
+  } catch {
+    return null;
+  }
+}
+
+export function savePersistedBandwidthEstimate(
+  bps: number,
+  options?: { storage?: Pick<Storage, "setItem"> | null; now?: number }
+): PersistedBandwidthEstimate | null {
+  if (!Number.isFinite(bps) || bps <= 0) return null;
+  const clampedBps = Math.round(Math.max(100_000, Math.min(100_000_000, bps)));
+  const record: PersistedBandwidthEstimate = {
+    bps: clampedBps,
+    updatedAt: options?.now ?? Date.now(),
+  };
+  const storage = options?.storage === undefined ? getBrowserStorage() : options.storage;
+  if (storage) {
+    try {
+      storage.setItem(ABR_BW_STORAGE_KEY, JSON.stringify(record));
+    } catch { }
+  }
+  return record;
+}
+
+export function updateEwmaBandwidthEstimate(
+  previousBps: number | null | undefined,
+  sampleBps: number,
+  options?: { bytes?: number; durationMs?: number }
+): number | null {
+  if (!Number.isFinite(sampleBps) || sampleBps <= 0) return previousBps ?? null;
+  // Ignore tiny init/cached bursts so local cache hits don't skew throughput upward.
+  if (options?.bytes !== undefined && options.bytes < 32 * 1024) {
+    return previousBps ?? null;
+  }
+  if (options?.durationMs !== undefined && options.durationMs < 40) {
+    return previousBps ?? null;
+  }
+
+  const clampedSample = Math.max(100_000, Math.min(150_000_000, sampleBps));
+  if (!previousBps || !Number.isFinite(previousBps) || previousBps <= 0) {
+    return Math.round(clampedSample);
+  }
+
+  // Asymmetric EWMA: react swiftly to throughput drops, climb cautiously on bursts.
+  const alpha = clampedSample < previousBps ? 0.35 : 0.2;
+  return Math.round(previousBps * (1 - alpha) + clampedSample * alpha);
+}
+
+export function estimateInitialBandwidthBps(options?: {
+  storage?: Pick<Storage, "getItem"> | null;
+  connection?: NetworkConnectionLike | null;
+  now?: number;
+  bandwidthCapMbps?: number;
+}): number {
+  const now = options?.now ?? Date.now();
+  const storage = options?.storage === undefined ? getBrowserStorage() : options.storage;
+  const connection = options?.connection === undefined ? getBrowserNetworkConnection() : options.connection;
+
+  const persisted = loadPersistedBandwidthEstimate(storage);
+  const connectionHint = getNetworkConnectionHintBps(connection);
+
+  let estimate = DEFAULT_ABR_COLD_START_BPS;
+
+  if (persisted) {
+    const ageMs = Math.max(0, now - persisted.updatedAt);
+    if (ageMs < ABR_EWMA_STALE_MS) {
+      // Apply a 0.85 startup safety margin and decay stale entries gently toward cold-start baseline.
+      const freshness = Math.max(0, 1 - ageMs / ABR_EWMA_STALE_MS);
+      const safeStored = persisted.bps * 0.85;
+      estimate = DEFAULT_ABR_COLD_START_BPS + (safeStored - DEFAULT_ABR_COLD_START_BPS) * freshness;
+    }
+  } else if (connectionHint !== null) {
+    estimate = connectionHint;
+  }
+
+  if (connectionHint !== null) {
+    const eff = String(connection?.effectiveType || "").toLowerCase();
+    const isConstrainedNetwork =
+      Boolean(connection?.saveData) ||
+      eff === "slow-2g" ||
+      eff === "2g" ||
+      eff === "3g" ||
+      (typeof connection?.downlink === "number" && connection.downlink > 0 && connection.downlink < 9.5);
+    if (isConstrainedNetwork) {
+      estimate = Math.min(estimate, connectionHint);
+    }
+  }
+
+  estimate = Math.round(Math.max(MIN_ABR_ESTIMATE_BPS, Math.min(MAX_ABR_ESTIMATE_BPS, estimate)));
+
+  const capMbps = Number(options?.bandwidthCapMbps || 0);
+  if (Number.isFinite(capMbps) && capMbps > 0) {
+    estimate = Math.min(estimate, Math.round(capMbps * 1_000_000));
+  }
+
+  return Math.max(100_000, estimate);
+}
+
+export function formatAutoQualityLabel(height?: number | null): string {
+  const h = Number(height || 0);
+  return h > 0 ? `Auto (${h}p)` : "Auto";
+}
+
+export function isAutoQualityLabel(label?: string | null): boolean {
+  return /^Auto(?:\s*\(|$)/i.test(String(label || "").trim());
+}
+
+export function isAutoQualitySelection(
+  selectedValue: string | null | undefined,
+  qualityLabel?: string | null | undefined
+): boolean {
+  const val = String(selectedValue ?? "").trim();
+  if (!val || val === "-1" || val === "Auto") return true;
+  if (val === "Default" && isAutoQualityLabel(qualityLabel)) return true;
+  return false;
+}
+
+export function pickLowerShakaVariant(
+  variantTracks: any[],
+  currentTrack: any | null | undefined
+): any | null {
+  if (!Array.isArray(variantTracks) || variantTracks.length < 2) return null;
+  const active = currentTrack || variantTracks.find((t: any) => t?.active) || null;
+  if (!active) return null;
+
+  const activeBw = Number(active?.bandwidth || active?.videoBandwidth || 0);
+  const activeH = Number(active?.height || 0);
+  const withAudio = variantTracks.filter(shakaVariantHasAudio);
+  const pool = withAudio.length > 0 ? withAudio : variantTracks;
+
+  const lowerCandidates = pool.filter((t) => {
+    if (String(t?.id) === String(active?.id)) return false;
+    const bw = Number(t?.bandwidth || t?.videoBandwidth || 0);
+    const h = Number(t?.height || 0);
+    if (activeBw > 0 && bw > 0) return bw < activeBw;
+    if (activeH > 0 && h > 0) return h < activeH;
+    return false;
+  });
+
+  if (lowerCandidates.length === 0) return null;
+
+  // Pick the highest variant strictly below current so step-down is smooth rather than dropping straight to 144p.
+  const activeLang = String(active?.language || "").toLowerCase();
+  return lowerCandidates.slice().sort((a, b) => {
+    const aLangMatch = activeLang && String(a?.language || "").toLowerCase() === activeLang ? 1 : 0;
+    const bLangMatch = activeLang && String(b?.language || "").toLowerCase() === activeLang ? 1 : 0;
+    if (bLangMatch !== aLangMatch) return bLangMatch - aLangMatch;
+    const bwDiff = Number(b?.bandwidth || b?.videoBandwidth || 0) - Number(a?.bandwidth || a?.videoBandwidth || 0);
+    if (bwDiff !== 0) return bwDiff;
+    return Number(b?.height || 0) - Number(a?.height || 0);
+  })[0];
 }
 
 /**
@@ -52,14 +284,19 @@ export function buildShakaConfig({
   bandwidthCapMbps,
   drmKeys,
   drmConfig,
+  initialBandwidthEstimate,
 }: BuildShakaConfigOptions): Record<string, any> {
   const effectiveBufferTarget = !bufferTarget || bufferTarget <= 0 ? 15 : bufferTarget;
   const maxBandwidthBits = bandwidthCapMbps > 0 ? bandwidthCapMbps * 1_000_000 : Infinity;
+  const defaultBandwidthEstimate =
+    typeof initialBandwidthEstimate === "number" && Number.isFinite(initialBandwidthEstimate) && initialBandwidthEstimate > 0
+      ? Math.round(initialBandwidthEstimate)
+      : estimateInitialBandwidthBps({ bandwidthCapMbps });
 
   const config: Record<string, any> = {
     streaming: {
       bufferingGoal: effectiveBufferTarget,
-      rebufferingGoal: 2,
+      rebufferingGoal: 4,
       bufferBehind: 30,
       gapDetectionThreshold: 0.3,
       gapJumpTimerTime: 0.25,
@@ -67,7 +304,7 @@ export function buildShakaConfig({
       clearDecodingCache: true,
       inaccurateManifestTolerance: 2,
       stallEnabled: true,
-      stallThreshold: 1.5,
+      stallThreshold: 3.5,
       stallSkip: 0.25,
       allowMediaSourceRecoveries: true,
       retryParameters: {
@@ -80,15 +317,35 @@ export function buildShakaConfig({
     },
     abr: {
       enabled: true,
-      defaultBandwidthEstimate: 20_000_000,
-      switchInterval: 3,
-      bandwidthUpgradeTarget: 0.85,
+      defaultBandwidthEstimate,
+      useNetworkInformation: true,
+      preferNetworkInformationBandwidth: false,
+      switchInterval: 2,
+      bandwidthUpgradeTarget: 0.72,
       bandwidthDowngradeTarget: 0.95,
+      safeMarginSwitch: 2,
+      clearBufferSwitch: false,
+      droppedFrames: true,
+      restrictToElementSize: false,
+      restrictToScreenSize: false,
+      advanced: {
+        minBytes: 32 * 1024,
+        minTotalBytes: 128 * 1024,
+        fastHalfLife: 2.5,
+        slowHalfLife: 6,
+      },
       restrictions: {
         maxBandwidth: maxBandwidthBits,
       },
     },
     manifest: {
+      retryParameters: {
+        maxAttempts: 4,
+        baseDelay: 800,
+        backoffFactor: 2,
+        timeout: 25000,
+        fuzzFactor: 0.4,
+      },
       dash: {
         ignoreMinBufferTime: true,
         autoCorrectDrift: true,
@@ -102,7 +359,7 @@ export function buildShakaConfig({
         // places the new rendition at its media PTS instead of appending past the old buffer end.
         sequenceMode: false,
       },
-      defaultPresentationDelay: 10,
+      defaultPresentationDelay: 14,
     },
     preferredVideo: [{ codec: "hvc1" }, { codec: "hev1" }, { codec: "av01" }, { codec: "avc1" }],
     preferredAudio: [{ codec: "mp4a" }, { codec: "opus" }, { codec: "ec-3" }, { codec: "ac-3" }],

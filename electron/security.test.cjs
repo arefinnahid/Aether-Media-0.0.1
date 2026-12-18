@@ -209,9 +209,10 @@ test('Preload Context Bridge: channel allowlisting and event stripping', async (
   assert.equal(onceData, true);
 
   // Verify newly added channels are permitted
-  for (const ch of ['custom-pip-state', 'media-proxy-ready', 'media-transcoded', 'transcode-error']) {
+  for (const ch of ['custom-pip-state', 'media-proxy-ready', 'media-transcoded', 'transcode-error', 'stream-quality-refreshed', 'stream-quality-refresh-error']) {
     assert.ok(ALLOWED_LISTEN_CHANNELS.has(ch), `Expected ${ch} in ALLOWED_LISTEN_CHANNELS`);
   }
+  assert.ok(ALLOWED_SEND_CHANNELS.has('refresh-stream-quality'));
 
   // getPathForFile delegates
   assert.equal(preloadApi.getPathForFile({ mockPath: '/videos/test.mp4' }), '/videos/test.mp4');
@@ -459,4 +460,65 @@ test('Main Process Header Hook: stripUnsafeResponseHeaders is imported and strip
   assert.deepEqual(sampleHeaders, {
     'content-type': ['video/mp4'],
   });
+});
+
+test('TLS Policy: classifies Chromium/Node cert errors, debounces alerts, and supports fallbackWebContents', () => {
+  const tlsPolicy = require('./tls-policy.cjs');
+  tlsPolicy.clearAllowedHosts();
+
+  assert.equal(tlsPolicy.isChromiumCertificateError('Error: net::ERR_CERT_DATE_INVALID'), true);
+  assert.equal(tlsPolicy.isChromiumCertificateError('Error: net::ERR_CERT_AUTHORITY_INVALID'), true);
+  assert.equal(tlsPolicy.isChromiumCertificateError('Error: net::ERR_SSL_PROTOCOL_ERROR'), false);
+
+  assert.equal(tlsPolicy.isNodeCertificateError({ code: 'CERT_HAS_EXPIRED' }), true);
+  assert.equal(tlsPolicy.isNodeCertificateError({ code: 'EPROTO' }), false);
+
+  const sentEvents = [];
+  const mockWc = {
+    isDestroyed: () => false,
+    send: (ch, payload) => sentEvents.push({ ch, payload }),
+  };
+
+  let preventCalled = 0;
+  let allowResult = null;
+  tlsPolicy.handleElectronCertificateError({
+    event: { preventDefault: () => { preventCalled += 1; } },
+    webContents: null,
+    fallbackWebContents: () => mockWc,
+    url: 'https://expired.example.test/live.m3u8',
+    error: 'ERR_CERT_DATE_INVALID',
+    certificate: { fingerprint: 'sha256/abc=', issuerName: 'Test CA' },
+    callback: (allowed) => { allowResult = allowed; },
+  });
+  assert.equal(allowResult, false);
+  assert.equal(preventCalled, 0);
+  assert.equal(sentEvents.length, 1);
+  assert.equal(sentEvents[0].ch, 'tls-certificate-rejected');
+  assert.equal(sentEvents[0].payload.host, 'expired.example.test');
+  assert.equal(sentEvents[0].payload.fingerprint, 'sha256/abc=');
+
+  // Rapid repeat for same host within debounce window is suppressed
+  tlsPolicy.emitCertificateRejected({
+    webContents: mockWc,
+    url: 'https://expired.example.test/seg-1.ts',
+    error: 'ERR_CERT_DATE_INVALID',
+    now: Date.now(),
+  });
+  assert.equal(sentEvents.length, 1);
+
+  // Once host is allowed with matching fingerprint, certificate-error approves it
+  tlsPolicy.allowHost('expired.example.test', 'sha256/abc=');
+  tlsPolicy.handleElectronCertificateError({
+    event: { preventDefault: () => { preventCalled += 1; } },
+    webContents: null,
+    fallbackWebContents: () => mockWc,
+    url: 'https://expired.example.test/live.m3u8',
+    error: 'ERR_CERT_DATE_INVALID',
+    certificate: { fingerprint: 'sha256/abc=' },
+    callback: (allowed) => { allowResult = allowed; },
+  });
+  assert.equal(allowResult, true);
+  assert.equal(preventCalled, 1);
+
+  tlsPolicy.clearAllowedHosts();
 });

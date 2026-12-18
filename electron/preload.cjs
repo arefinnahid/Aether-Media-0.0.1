@@ -74,6 +74,7 @@ const ALLOWED_SEND_CHANNELS = new Set([
   'converter:start',
   'converter:cancel',
   'set-scraping-options',
+  'refresh-stream-quality',
 ]);
 
 const ALLOWED_LISTEN_CHANNELS = new Set([
@@ -105,6 +106,8 @@ const ALLOWED_LISTEN_CHANNELS = new Set([
   'media-proxy-ready',
   'media-transcoded',
   'transcode-error',
+  'stream-quality-refreshed',
+  'stream-quality-refresh-error',
 ]);
 
 function createPreloadApi(deps = {}) {

@@ -11,6 +11,12 @@ const require = createRequire(import.meta.url);
 const { safeFetch, consumeOrCancelResponse } = require('./electron/safe-fetch.cjs');
 const {
   stripUnsafeResponseHeaders,
+  normalizeMimeType,
+  isBinaryMediaMimeType,
+  isGenericBinaryMimeType,
+  bufferHasBinaryControlBytes,
+  isLikelyHlsManifestBuffer,
+  isLikelyDashManifestBuffer,
   getMediaContentType,
   rewriteM3u8ForProxy,
   rewriteDashManifest,
@@ -250,18 +256,26 @@ async function handleProxyRequest(req: Request, res: Response): Promise<void> {
     clearTimeout(timeout);
 
     const upstreamContentType = String(upstream.headers.get('content-type') || '').toLowerCase();
+    const upstreamMimeBase = normalizeMimeType(upstreamContentType);
+    const isExplicitBinaryUpstream =
+      isBinaryMediaMimeType(upstreamContentType) ||
+      (upstream.status === 206 && !upstreamContentType.includes('mpegurl') && !upstreamContentType.includes('dash+xml'));
     const pathnameLower = new URL(finalUrl).pathname.toLowerCase();
     const paramFileLower = String(req.params?.filename || '').toLowerCase();
     const looksLikeM3u8 =
-      pathnameLower.endsWith('.m3u8') ||
-      pathnameLower.endsWith('.m3u') ||
-      paramFileLower.endsWith('.m3u8') ||
-      upstreamContentType.includes('mpegurl') ||
-      upstreamContentType.includes('m3u');
+      !isExplicitBinaryUpstream && (
+        pathnameLower.endsWith('.m3u8') ||
+        pathnameLower.endsWith('.m3u') ||
+        paramFileLower.endsWith('.m3u8') ||
+        upstreamContentType.includes('mpegurl') ||
+        upstreamContentType.includes('m3u')
+      );
     const looksLikeMpd =
-      pathnameLower.endsWith('.mpd') ||
-      paramFileLower.endsWith('.mpd') ||
-      upstreamContentType.includes('dash+xml');
+      !isExplicitBinaryUpstream && (
+        pathnameLower.endsWith('.mpd') ||
+        paramFileLower.endsWith('.mpd') ||
+        upstreamContentType.includes('dash+xml')
+      );
 
     if (!upstream.ok && upstream.status !== 206) {
       await consumeOrCancelResponse(upstream);
@@ -275,32 +289,68 @@ async function handleProxyRequest(req: Request, res: Response): Promise<void> {
       if (req.method === 'HEAD') {
         await consumeOrCancelResponse(upstream);
         res.status(200);
-        res.setHeader('Content-Type', 'application/vnd.apple.mpegurl; charset=utf-8');
+        res.setHeader(
+          'Content-Type',
+          isGenericBinaryMimeType(upstreamMimeBase)
+            ? 'application/octet-stream'
+            : 'application/vnd.apple.mpegurl; charset=utf-8'
+        );
         res.end();
         return;
       }
-      const text = await upstream.text();
-      if (text.trimStart().startsWith('#EXTM3U')) {
-        const rewritten = rewriteM3u8ForProxy(text, finalUrl, proxyBase, rid || null);
+      const rawBuf = Buffer.from(await upstream.arrayBuffer());
+      const sniffed = sniffMediaType(rawBuf);
+      if (!sniffed && !bufferHasBinaryControlBytes(rawBuf) && isLikelyHlsManifestBuffer(rawBuf)) {
+        const rewritten = rewriteM3u8ForProxy(rawBuf.toString('utf8'), finalUrl, proxyBase, rid || null);
         res.status(200);
         res.setHeader('Content-Type', 'application/vnd.apple.mpegurl; charset=utf-8');
         res.setHeader('Cache-Control', 'no-cache');
         res.send(rewritten);
         return;
       }
-      res.status(200);
-      res.setHeader('Content-Type', upstreamContentType || 'text/plain; charset=utf-8');
-      res.send(text);
+      res.status(upstream.status);
+      res.setHeader(
+        'Content-Type',
+        sniffed ||
+          (isGenericBinaryMimeType(upstreamMimeBase) && bufferHasBinaryControlBytes(rawBuf) ? 'video/mp2t' : '') ||
+          upstreamMimeBase ||
+          'application/octet-stream'
+      );
+      res.setHeader('Content-Length', String(rawBuf.length));
+      res.send(rawBuf);
       return;
     }
 
     if (looksLikeMpd) {
-      const text = await upstream.text();
-      const rewritten = rewriteDashManifest(text, finalUrl, proxyBase, rid || null);
-      res.status(200);
-      res.setHeader('Content-Type', 'application/dash+xml; charset=utf-8');
-      res.setHeader('Cache-Control', 'no-cache');
-      res.send(rewritten);
+      if (req.method === 'HEAD') {
+        await consumeOrCancelResponse(upstream);
+        res.status(200);
+        res.setHeader(
+          'Content-Type',
+          isGenericBinaryMimeType(upstreamMimeBase)
+            ? 'application/octet-stream'
+            : 'application/dash+xml; charset=utf-8'
+        );
+        res.end();
+        return;
+      }
+      const rawBuf = Buffer.from(await upstream.arrayBuffer());
+      const sniffed = sniffMediaType(rawBuf);
+      if (!sniffed && !bufferHasBinaryControlBytes(rawBuf) && isLikelyDashManifestBuffer(rawBuf)) {
+        const rewritten = rewriteDashManifest(rawBuf.toString('utf8'), finalUrl, proxyBase, rid || null);
+        res.status(200);
+        res.setHeader('Content-Type', 'application/dash+xml; charset=utf-8');
+        res.setHeader('Cache-Control', 'no-cache');
+        res.send(rewritten);
+        return;
+      }
+      res.status(upstream.status);
+      res.setHeader(
+        'Content-Type',
+        sniffed || upstreamMimeBase || 'application/octet-stream'
+      );
+      res.setHeader('Content-Length', String(rawBuf.length));
+      res.send(rawBuf);
       return;
     }
 

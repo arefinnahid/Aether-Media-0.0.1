@@ -136,6 +136,42 @@ function createFormatScoring({
       return (n >= 144 && n <= 4320 && n !== 264 && n !== 265) ? n : 0;
     };
 
+    // Prefer an adaptive ABR master manifest (.m3u8 / .mpd) when available so Shaka Player
+    // can dynamically adapt quality to network conditions instead of locking to 1080p.
+    const abrManifestFromQualities = qualities
+      .map((q) => {
+        const url = String(q?.value || q?.videoUrl || q?.url || '').trim();
+        const label = String(q?.label || '').trim();
+        return {
+          url,
+          label,
+          res: getRes(label),
+          isManifest: isLikelyManifestUrl(url),
+          headers: (playwrightResult.qualityHeaders && playwrightResult.qualityHeaders[url]) || primaryHeaders,
+        };
+      })
+      .find(
+        (q) =>
+          q.url &&
+          q.isManifest &&
+          (q.res === 0 || /^auto\b|^master\b/i.test(q.label))
+      );
+
+    if (abrManifestFromQualities) {
+      console.log(`[PICK-PREFERRED] Selected ABR manifest (${abrManifestFromQualities.label || 'Auto'}) from ${qualities.length} qualities`);
+      return { url: abrManifestFromQualities.url, source: abrManifestFromQualities.label || 'Auto', headers: abrManifestFromQualities.headers };
+    }
+
+    const primaryMatchingQuality = qualities.find((q) => String(q?.value || q?.videoUrl || q?.url || '').trim() === primaryUrl);
+    if (isLikelyManifestUrl(primaryUrl) && (!primaryMatchingQuality || getRes(primaryMatchingQuality.label) === 0)) {
+      console.log(`[PICK-PREFERRED] Keeping primary ABR manifest (${primaryMatchingQuality?.label || 'Auto'}) over static single-resolution variants`);
+      return {
+        url: primaryUrl,
+        source: primaryMatchingQuality?.label || 'Auto',
+        headers: (playwrightResult.qualityHeaders && playwrightResult.qualityHeaders[primaryUrl]) || primaryHeaders,
+      };
+    }
+
     // Find a quality entry by resolution, preferring 1080p > 720p > highest (and non-AV1 over AV1)
     const withRes = qualities
       .map(q => {

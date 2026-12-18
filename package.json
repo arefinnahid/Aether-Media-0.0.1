@@ -7,9 +7,9 @@
   "version": "0.0.1",
   "main": "electron/aether-electron-main.cjs",
   "scripts": {
-    "dev": "vite --host 0.0.0.0 --port 3000",
-    "dev:lite": "vite --host 0.0.0.0 --port 3000",
-    "dev:pw": "cross-env AETHER_PW=1 vite --host 0.0.0.0 --port 3000",
+    "dev": "tsx server.ts",
+    "dev:lite": "tsx server.ts",
+    "dev:pw": "cross-env AETHER_PW=1 tsx server.ts",
     "install:pw": "cross-env PLAYWRIGHT_BROWSERS_PATH=ms-playwright playwright install chromium",
     "build:ass": "node resources/scripts/sync-jassub-assets.js",
     "build:adblock": "node resources/scripts/build-adblock-cache.js",
@@ -22,7 +22,7 @@
     "app": "npm run build && electron electron/aether-electron-main.cjs",
     "app:lite": "npm run app",
     "app:pw": "npm run build:pw && electron electron/aether-electron-main.cjs",
-    "start": "electron electron/aether-electron-main.cjs",
+    "start": "cross-env NODE_ENV=production tsx server.ts",
     "clean": "node -e \"const fs=require('fs');const p='release';if(fs.existsSync(p)){fs.rmSync(p,{recursive:true,force:true});console.log('Cleaned release/')}\"",
     "dist": "npm run build && electron-builder build --windows",
     "dist:lite": "npm run dist",
@@ -45,7 +45,9 @@
     "@ghostery/adblocker": "^2.20.3",
     "@ghostery/adblocker-electron": "^2.20.3",
     "@ghostery/adblocker-playwright": "^2.20.3",
+    "@types/express": "^5.0.6",
     "cross-env": "^10.1.0",
+    "express": "^5.3.0",
     "http-proxy-agent": "^9.1.0",
     "https-proxy-agent": "^9.1.0",
     "jassub": "^2.5.38",
@@ -58,7 +60,8 @@
     "react-dom": "19.2.3",
     "shaka-player": "^5.2.0",
     "socks-proxy-agent": "^10.1.0",
-    "tldts-experimental": "^7.6.8"
+    "tldts-experimental": "^7.6.8",
+    "tsx": "^4.23.16"
   },
   "devDependencies": {
     "@tailwindcss/vite": "4.1.17",

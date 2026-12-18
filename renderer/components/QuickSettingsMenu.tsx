@@ -223,7 +223,9 @@ export function QuickSettingsMenu({
                     const { baseLabel, bitrateStr } = parseQualityOptionLabel(opt.label);
 
                     const isAutoSelected = selectedQualityValueRef.current === '-1' || selectedQualityValueRef.current === 'Auto';
+                    const isAutoOption = opt.value === '-1' || opt.value === 'Auto' || /^Auto\b/i.test(opt.label);
                     const isSelected = selectedQualityValueRef.current === opt.value ||
+                      (isAutoSelected && isAutoOption) ||
                       (selectedQualityValueRef.current === 'Default' && quality === opt.label) ||
                       (!isAutoSelected && (quality === opt.label || quality === baseLabel));
 

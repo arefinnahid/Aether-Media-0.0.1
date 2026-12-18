@@ -19,11 +19,19 @@ import {
   detectSegmentContentType,
   discoverShakaAudioTracks,
   discoverShakaTextTracks,
+  estimateInitialBandwidthBps,
   findMatchingShakaAudioTrack,
+  formatAutoQualityLabel,
+  isAutoQualityLabel,
+  isAutoQualitySelection,
+  loadPersistedBandwidthEstimate,
   normalizeClearKeyLicenseResponse,
   pickHighestShakaVariant,
+  pickLowerShakaVariant,
   pickShakaVariantForQuality,
+  savePersistedBandwidthEstimate,
   shakaVariantHasAudio,
+  updateEwmaBandwidthEstimate,
   type ShakaStreamFormat,
 } from "./shaka-helpers";
 import { clampBandwidthCapMbps, parseBufferTargetSeconds } from "../preferences/settings-utils";
@@ -71,6 +79,7 @@ export interface InitializeShakaPlayerParams {
   unfreezeFrame: (instant?: boolean) => void;
   onFatalError: () => void;
   onMissingAudioFallback?: (info: { targetUrl: string; selectedVariant: any }) => boolean;
+  onVariantChanged?: () => void;
   onDrmDiagnosticsUpdate?: (snapshot: DrmDiagnosticsSnapshot | null) => void;
   onDrmFatalError?: (userMessage: string) => void;
 }
@@ -81,6 +90,7 @@ export interface ShakaNetworkingFilterOptions {
   getDrmConfig?: () => DrmSessionConfig | null;
   onLicenseRequestSent?: () => void;
   onLicenseResponseReceived?: (latencyMs: number | null) => void;
+  onSegmentBandwidthSample?: (sample: { bytes: number; timeMs: number; bps: number }) => void;
 }
 
 /**
@@ -131,11 +141,20 @@ export function registerShakaNetworkingFilters(
     const isElectronLocalProxy = /^https?:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?\/proxy(?:\/|\?|$)/i.test(firstUri);
     if (!isElectronLocalProxy) return;
 
+    // Requests carrying ?rid=... already receive authoritative stored headers from the local proxy.
+    // Likewise, direct stream/playlist URLs (.m3u8/.mpd/.ts/.mp4) must not fabricate a Referer/Origin
+    // pointing at themselves, which causes IPTV workers/CDNs to reject or redirect to promo slates.
     const referer = opts.getReferer() || "";
     if (referer && /^https?:\/\//i.test(referer)) {
       try {
-        request.headers["Referer"] = new URL(referer).origin + "/";
-        request.headers["Origin"] = new URL(referer).origin;
+        const proxyParsed = new URL(firstUri);
+        if (proxyParsed.searchParams.has("rid")) return;
+        const refererParsed = new URL(referer);
+        if (/\.(?:m3u8?|mpd|ts|m4s|mp4|mkv|webm|flv|mov|aac)(?:$|\?|#)/i.test(refererParsed.pathname)) {
+          return;
+        }
+        request.headers["Referer"] = refererParsed.origin + "/";
+        request.headers["Origin"] = refererParsed.origin;
       } catch { }
     }
   });
@@ -180,6 +199,7 @@ export function registerShakaNetworkingFilters(
       const time = response.timeMs ?? 0;
       if (time > 0 && size > 0) {
         const bps = (size * 8) / (time / 1000);
+        opts.onSegmentBandwidthSample?.({ bytes: size, timeMs: time, bps });
         console.log(`[SHAKA-NET] Segment: ${(size / 1024).toFixed(1)} KB in ${time} ms (${(bps / 1_000_000).toFixed(2)} Mbps)`);
       }
     }
@@ -348,11 +368,15 @@ export async function initializeShakaPlayer(params: InitializeShakaPlayerParams)
 
   const rawBufferTarget = parseBufferTargetSeconds(localStorage.getItem("pref_bufferTarget"));
   const prefBandwidthCapMbps = clampBandwidthCapMbps(localStorage.getItem("pref_bandwidthCap"));
+  const initialBandwidthEstimate = estimateInitialBandwidthBps({
+    bandwidthCapMbps: prefBandwidthCapMbps,
+  });
   const shakaConfig = buildShakaConfig({
     bufferTarget: rawBufferTarget,
     bandwidthCapMbps: prefBandwidthCapMbps,
     drmKeys: streamDrmKeysRef.current,
     drmConfig: effectiveDrmConfig,
+    initialBandwidthEstimate,
   });
 
   if (shakaConfig.drm) {
@@ -370,6 +394,18 @@ export async function initializeShakaPlayer(params: InitializeShakaPlayerParams)
   let lastLicenseLatencyMs: number | null = null;
   let lastDrmError: string | null = null;
   let recoveryInFlight = false;
+  let ewmaBps: number | null = loadPersistedBandwidthEstimate()?.bps ?? initialBandwidthEstimate;
+  let lastSavedBwAt = 0;
+  let hasPlaybackStartedForAbr = false;
+  const recentRebufferAt: number[] = [];
+  let stallCooldownTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const clearStallCooldownTimer = () => {
+    if (stallCooldownTimer) {
+      clearTimeout(stallCooldownTimer);
+      stallCooldownTimer = null;
+    }
+  };
 
   const emitDiagnostics = (extra?: Partial<DrmDiagnosticsSnapshot>) => {
     if (!onDrmDiagnosticsUpdate) return;
@@ -431,10 +467,28 @@ export async function initializeShakaPlayer(params: InitializeShakaPlayerParams)
       }
       emitDiagnostics();
     },
+    onSegmentBandwidthSample: ({ bytes, timeMs, bps }) => {
+      const nextEwma = updateEwmaBandwidthEstimate(ewmaBps, bps, {
+        bytes,
+        durationMs: timeMs,
+      });
+      if (nextEwma !== null) {
+        ewmaBps = nextEwma;
+        const now = Date.now();
+        if (now - lastSavedBwAt >= 2000) {
+          lastSavedBwAt = now;
+          savePersistedBandwidthEstimate(nextEwma, { now });
+        }
+      }
+    },
   });
 
   shakaPlayer.addEventListener("drmsessionupdate", () => {
     emitDiagnostics();
+  });
+
+  shakaPlayer.addEventListener("unloading", () => {
+    clearStallCooldownTimer();
   });
 
   const handleDrmRecovery = async (detail: any): Promise<boolean> => {
@@ -606,11 +660,93 @@ export async function initializeShakaPlayer(params: InitializeShakaPlayerParams)
     }
   });
 
+  const handleMidPlaybackRebuffer = () => {
+    if (
+      !hasPlaybackStartedForAbr ||
+      recoveryInFlight ||
+      isRetryingStreamRef.current ||
+      isDrmRecoveringRef?.current ||
+      video.paused ||
+      video.seeking
+    ) {
+      return;
+    }
+
+    if (ewmaBps) {
+      ewmaBps = Math.max(250_000, Math.round(ewmaBps * 0.72));
+      savePersistedBandwidthEstimate(ewmaBps);
+    }
+
+    if (!isAutoQualitySelection(selectedQualityValueRef.current, currentQualityLabelRef.current)) {
+      return;
+    }
+
+    const now = Date.now();
+    recentRebufferAt.push(now);
+    while (recentRebufferAt.length > 0 && now - recentRebufferAt[0] > 30_000) {
+      recentRebufferAt.shift();
+    }
+
+    if (recentRebufferAt.length < 2) return;
+    recentRebufferAt.length = 0;
+
+    try {
+      const tracks = shakaPlayer.getVariantTracks?.() || [];
+      const activeTrack = tracks.find((t: any) => t?.active) || null;
+      const lowerTrack = pickLowerShakaVariant(tracks, activeTrack);
+      if (!lowerTrack) return;
+
+      const latestCapMbps = clampBandwidthCapMbps(localStorage.getItem("pref_bandwidthCap"));
+      const userCapBits = latestCapMbps > 0 ? latestCapMbps * 1_000_000 : Infinity;
+      const lowerBw = Number(lowerTrack?.bandwidth || lowerTrack?.videoBandwidth || 0);
+      const tempCapBits =
+        lowerBw > 0
+          ? Math.min(userCapBits, Math.max(400_000, Math.round(lowerBw * 1.25)))
+          : userCapBits;
+
+      shakaPlayer.configure({
+        abr: {
+          enabled: true,
+          switchInterval: 5,
+          bandwidthUpgradeTarget: 0.65,
+          restrictions: { maxBandwidth: tempCapBits },
+        },
+      });
+      shakaPlayer.selectVariantTrack(lowerTrack, /* clearBuffer */ false);
+      setQuality(formatAutoQualityLabel(lowerTrack.height));
+      params.onVariantChanged?.();
+      console.warn(
+        `[SHAKA-ABR] Repeated stalls detected — stepped down to ${lowerTrack.height || 0}p (${Math.round(lowerBw / 1000)}kbps) with 25s cooldown`
+      );
+
+      clearStallCooldownTimer();
+      stallCooldownTimer = setTimeout(() => {
+        stallCooldownTimer = null;
+        if (isCancelled() || shakaRef.current !== shakaPlayer) return;
+        if (!isAutoQualitySelection(selectedQualityValueRef.current, currentQualityLabelRef.current)) return;
+        const restoredCapMbps = clampBandwidthCapMbps(localStorage.getItem("pref_bandwidthCap"));
+        const restoredMaxBits = restoredCapMbps > 0 ? restoredCapMbps * 1_000_000 : Infinity;
+        try {
+          shakaPlayer.configure({
+            abr: {
+              enabled: true,
+              switchInterval: 4,
+              bandwidthUpgradeTarget: 0.72,
+              restrictions: { maxBandwidth: restoredMaxBits },
+            },
+          });
+        } catch { }
+      }, 25_000);
+    } catch { }
+  };
+
   shakaPlayer.addEventListener("buffering", (event: any) => {
     if (event.buffering) {
       if (!isRetryingStreamRef.current && !isDrmRecoveringRef?.current) setOnlineLoadingText("");
       setIsOnlineLoading(true);
+      handleMidPlaybackRebuffer();
     } else if (!youtubeQualitySwitchPendingRef.current && !isRetryingStreamRef.current && !recoveryInFlight) {
+      hasPlaybackStartedForAbr = true;
       setIsOnlineLoading(false);
     }
   });
@@ -619,6 +755,7 @@ export async function initializeShakaPlayer(params: InitializeShakaPlayerParams)
     console.warn(isHls ? "[SHAKA-STALL] HLS stall detected — Shaka will auto-skip" : "[SHAKA-STALL] Stall detected — Shaka will auto-skip");
     setIsOnlineLoading(true);
     if (!isRetryingStreamRef.current && !isDrmRecoveringRef?.current) setOnlineLoadingText("");
+    handleMidPlaybackRebuffer();
   });
 
   shakaPlayer.addEventListener("gapjumped", () => {
@@ -683,6 +820,20 @@ export async function initializeShakaPlayer(params: InitializeShakaPlayerParams)
       });
     }
 
+    const syncAutoQualityUi = (tracks?: any[]) => {
+      try {
+        const list = tracks || shakaPlayer.getVariantTracks() || [];
+        if (list.length <= 1) return;
+        const active = list.find((t: any) => t?.active) || null;
+        if (
+          hasNativeMultiLevelQualityRef.current &&
+          isAutoQualitySelection(selectedQualityValueRef.current, currentQualityLabelRef.current)
+        ) {
+          setQuality(formatAutoQualityLabel(active?.height));
+        }
+      } catch { }
+    };
+
     const updateShakaQualities = () => {
       try {
         const tracks = shakaPlayer.getVariantTracks();
@@ -692,30 +843,29 @@ export async function initializeShakaPlayer(params: InitializeShakaPlayerParams)
 
         if (
           !preserveQualityOptionsRef.current ||
-          (!isYoutubeStreamRef.current && nativeLevelOptions.length > 1 && currentQualityLabelRef.current === "Auto")
+          (!isYoutubeStreamRef.current && nativeLevelOptions.length > 1 && isAutoQualityLabel(currentQualityLabelRef.current))
         ) {
           if (nativeLevelOptions.length > 1) {
             setQualityOptions([
-              ...nativeLevelOptions,
               { label: "Auto", value: "-1", isNativeDashLevel: true, levelIndex: -1, format },
+              ...nativeLevelOptions,
             ] as any);
             hasNativeMultiLevelQualityRef.current = true;
+            const activeTrack = tracks.find((t: any) => t?.active) || null;
+            const isAuto = isAutoQualitySelection(selectedQualityValueRef.current, currentQualityLabelRef.current);
             const currentExists = nativeLevelOptions.some(
               (opt) => opt.value === selectedQualityValueRef.current
             );
-            if (
-              !currentExists &&
-              selectedQualityValueRef.current !== "-1"
-            ) {
-              const highestOpt = nativeLevelOptions[0];
-              setQuality(highestOpt.label);
-              currentQualityLabelRef.current = highestOpt.label;
-              selectedQualityValueRef.current = highestOpt.value;
+            if (isAuto || !currentExists) {
+              selectedQualityValueRef.current = "-1";
+              currentQualityLabelRef.current = "Auto";
+              setQuality(formatAutoQualityLabel(activeTrack?.height));
             }
           } else if (nativeLevelOptions.length === 1) {
             const singleLabel = nativeLevelOptions[0].label;
             const singleValue = nativeLevelOptions[0].value;
             setQuality(singleLabel);
+            currentQualityLabelRef.current = singleLabel;
             selectedQualityValueRef.current = singleValue;
             hasNativeMultiLevelQualityRef.current = true;
             setQualityOptions([
@@ -741,72 +891,85 @@ export async function initializeShakaPlayer(params: InitializeShakaPlayerParams)
       const loadedTracks = shakaPlayer.getVariantTracks() || [];
       if (loadedTracks.length > 0) {
         const capBits = prefBandwidthCapMbps > 0 ? prefBandwidthCapMbps * 1_000_000 : Infinity;
-        const rawHighest = pickHighestShakaVariant(loadedTracks, capBits);
-        const activeVariant = loadedTracks.find((t: any) => t.active) || rawHighest;
-        // When multiple audio renditions exist, preserve the active/DEFAULT=YES audio track
-        // while stepping up to the target video height (or capped max when bandwidthCap is set).
-        const audioMatchedHighest =
-          rawHighest && Number(rawHighest.height || 0) > 0 && shakaVariantHasAudio(activeVariant)
-            ? pickShakaVariantForQuality(loadedTracks, {
-                targetHeight: rawHighest.height,
-                activeTrack: activeVariant,
-              })
-            : null;
-        const highestVariant =
-          audioMatchedHighest &&
-          (!Number.isFinite(capBits) ||
-            Number(audioMatchedHighest.bandwidth || audioMatchedHighest.videoBandwidth || 0) <= capBits)
-            ? audioMatchedHighest
-            : rawHighest;
-        const activeBw = Number(activeVariant?.bandwidth || activeVariant?.videoBandwidth || 0);
-        const activeExceedsCap =
-          Boolean(activeVariant) &&
-          Number.isFinite(capBits) &&
-          capBits > 0 &&
-          activeBw > capBits &&
-          Number(highestVariant?.id) !== Number(activeVariant?.id);
-        const shouldSelectHighest =
-          Boolean(highestVariant) &&
-          loadedTracks.length > 1 &&
-          (
-            !activeVariant ||
-            activeExceedsCap ||
-            Number(highestVariant.height || 0) > Number(activeVariant.height || 0) ||
-            (!shakaVariantHasAudio(activeVariant) && shakaVariantHasAudio(highestVariant))
-          );
+        const activeVariant = loadedTracks.find((t: any) => t.active) || null;
+        const hasAudioVariants = loadedTracks.some(shakaVariantHasAudio);
+        const matchesExplicitNativeLevel = loadedTracks.some(
+          (t: any) => String(t?.id) === String(selectedQualityValueRef.current || "")
+        );
+        const isAutoMode =
+          isAutoQualitySelection(selectedQualityValueRef.current, currentQualityLabelRef.current) ||
+          !matchesExplicitNativeLevel;
 
-        const syncQualityLabelForVariant = (targetVariant: any) => {
-          if (!targetVariant) return;
+        let chosenVariant: any = activeVariant || loadedTracks[0] || null;
+
+        if (isAutoMode) {
+          shakaPlayer.configure({
+            abr: {
+              enabled: true,
+              restrictions: { maxBandwidth: capBits },
+            },
+          });
+
+          if (
+            loadedTracks.length > 1 &&
+            activeVariant &&
+            !shakaVariantHasAudio(activeVariant) &&
+            hasAudioVariants
+          ) {
+            const audioReplacement =
+              (Number(activeVariant.height || 0) > 0
+                ? pickShakaVariantForQuality(loadedTracks, {
+                    targetHeight: activeVariant.height,
+                    activeTrack: activeVariant,
+                  })
+                : null) || pickHighestShakaVariant(loadedTracks, capBits);
+            if (audioReplacement && shakaVariantHasAudio(audioReplacement)) {
+              shakaPlayer.selectVariantTrack(audioReplacement, /* clearBuffer */ false);
+              chosenVariant = audioReplacement;
+            }
+          }
+
+          if (loadedTracks.length > 1 && hasNativeMultiLevelQualityRef.current) {
+            selectedQualityValueRef.current = "-1";
+            currentQualityLabelRef.current = "Auto";
+            setQuality(formatAutoQualityLabel(chosenVariant?.height));
+          }
+          console.log(
+            `[SHAKA-ABR] Auto ABR active (initial=${chosenVariant?.height || 0}p, estimate=${Math.round(initialBandwidthEstimate / 1000)}kbps${Number.isFinite(capBits) ? `, cap=${prefBandwidthCapMbps}Mbps` : ""})`
+          );
+        } else {
+          const explicitTrack = loadedTracks.find(
+            (t: any) => String(t?.id) === String(selectedQualityValueRef.current)
+          );
+          const requestedTarget = explicitTrack
+            ? pickShakaVariantForQuality(loadedTracks, {
+                targetId: explicitTrack.id,
+                targetHeight: explicitTrack.height,
+                activeTrack: activeVariant,
+              }) || explicitTrack
+            : null;
+          const targetBw = Number(requestedTarget?.bandwidth || requestedTarget?.videoBandwidth || 0);
+          const finalTarget =
+            requestedTarget && (!Number.isFinite(capBits) || targetBw <= 0 || targetBw <= capBits)
+              ? requestedTarget
+              : pickHighestShakaVariant(loadedTracks, capBits) || requestedTarget;
+
+          shakaPlayer.configure({ abr: { enabled: false } });
+          if (finalTarget && String(finalTarget.id) !== String(activeVariant?.id)) {
+            shakaPlayer.selectVariantTrack(finalTarget, /* clearBuffer */ true);
+          }
+          chosenVariant = finalTarget || chosenVariant;
+
           const matchingLevel = buildShakaQualityLevels(loadedTracks, format).find(
-            (opt) => opt.levelIndex === targetVariant.id || (targetVariant.height > 0 && opt.height === targetVariant.height)
+            (opt) => opt.levelIndex === chosenVariant?.id || (chosenVariant?.height > 0 && opt.height === chosenVariant.height)
           );
           if (matchingLevel && hasNativeMultiLevelQualityRef.current) {
             setQuality(matchingLevel.label);
             currentQualityLabelRef.current = matchingLevel.label;
             selectedQualityValueRef.current = matchingLevel.value;
           }
-        };
-
-        if (shouldSelectHighest && highestVariant) {
-          shakaPlayer.configure({ abr: { enabled: false } });
-          shakaPlayer.selectVariantTrack(highestVariant, /* clearBuffer */ true);
-          syncQualityLabelForVariant(highestVariant);
-          console.log(`[SHAKA] Selected highest variant after load: ${highestVariant.height || 0}p (id=${highestVariant.id}, lang=${highestVariant.language || 'und'}${Number.isFinite(capBits) ? `, cap=${prefBandwidthCapMbps}Mbps` : ''})`);
-        } else if (
-          loadedTracks.length > 1 &&
-          hasNativeMultiLevelQualityRef.current &&
-          selectedQualityValueRef.current !== "-1" &&
-          activeVariant &&
-          highestVariant &&
-          Number(activeVariant.height || 0) >= Number(highestVariant.height || 0)
-        ) {
-          shakaPlayer.configure({ abr: { enabled: false } });
-          if (Number.isFinite(capBits)) {
-            syncQualityLabelForVariant(highestVariant);
-          }
         }
 
-        const chosenVariant = (shouldSelectHighest ? highestVariant : activeVariant) || highestVariant;
         initialChosenVariant = chosenVariant;
         if (
           isHls &&
@@ -913,6 +1076,17 @@ export async function initializeShakaPlayer(params: InitializeShakaPlayerParams)
     shakaPlayer.addEventListener("trackschanged", () => {
       updateShakaQualities();
       emitDiagnostics();
+      params.onVariantChanged?.();
+    });
+
+    shakaPlayer.addEventListener("adaptation", () => {
+      syncAutoQualityUi();
+      params.onVariantChanged?.();
+    });
+
+    shakaPlayer.addEventListener("variantchanged", () => {
+      syncAutoQualityUi();
+      params.onVariantChanged?.();
     });
 
     isRetryingStreamRef.current = false;
